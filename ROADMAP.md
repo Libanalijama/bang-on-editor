@@ -157,4 +157,4 @@ signing it off on real footage.
 | Stage 2 | ~19 min | 38% (48→86%) | 5% (7→12%) |
 | Stage 3 | ~18 min | 28% (0→28%) | 3% (14→17%) |
 | Stage 4 | ~18 min | 16% (28→44%) | 2% (17→19%) |
-| Stage 4 fixes | ~15 min of work (plus an SSD disconnect) | see report | |
+| Stage 4 fixes | ~15 min of work (plus an SSD disconnect) | 4% (44→48%) | 1% (19→20%) |
