@@ -1,0 +1,206 @@
+import AppKit
+import AVFoundation
+import CutEngine
+import SwiftUI
+
+/// Lets clips be opened from Finder ("Open With" / dropping on the Dock icon / `open -a`).
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    static var pendingOpen: ((URL) -> Void)?
+    static var queued: [URL] = []
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for u in urls { if let h = Self.pendingOpen { h(u) } else { Self.queued.append(u) } }
+    }
+}
+
+@main
+struct BangOnEditorApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
+    @StateObject private var store = EditorStore()
+
+    init() {
+        NSApplication.shared.setActivationPolicy(.regular)
+        DispatchQueue.main.async { NSApp.activate(ignoringOtherApps: true) }
+    }
+
+    var body: some Scene {
+        WindowGroup("Bang On Editor") {
+            ContentView(store: store)
+                .frame(minWidth: 1100, minHeight: 720)
+                .onAppear {
+                    AppDelegate.pendingOpen = { url in Task { @MainActor in store.open(url) } }
+                    for u in AppDelegate.queued { store.open(u) }
+                    AppDelegate.queued = []
+                }
+        }
+        .handlesExternalEvents(matching: [])
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("Import Clip…") { store.chooseImport() }.keyboardShortcut("i")
+                Button("Open Project…") { store.chooseOpen() }.keyboardShortcut("o")
+            }
+            CommandGroup(replacing: .undoRedo) {
+                Button("Undo") { store.undo() }.keyboardShortcut("z").disabled(!store.canUndo)
+                Button("Redo") { store.redo() }.keyboardShortcut("z", modifiers: [.command, .shift]).disabled(!store.canRedo)
+            }
+            CommandMenu("Edit Cut") {
+                Button("Split at Playhead  (S)") { store.splitAtPlayhead() }
+                Button("Delete Selected  (⌫)") { store.deleteSelectedClip() }
+                Divider()
+                ForEach(Pacing.allCases, id: \.self) { p in
+                    Button("Pacing: \(p.label)") { store.setPacing(p) }
+                }
+            }
+            CommandMenu("Export") {
+                Button("Movie — HEVC, full resolution…") { store.exportMovie(.hevcHigh) }.keyboardShortcut("e")
+                Button("Movie — ProRes 422 master…") { store.exportMovie(.proResMaster) }
+                Button("Timeline for Resolve / Premiere (OTIO)…") { store.exportTimeline() }
+            }
+        }
+    }
+}
+
+struct ContentView: View {
+    @ObservedObject var store: EditorStore
+    @State private var dropTarget = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            toolbar
+            Divider()
+            HSplitView {
+                VStack(spacing: 0) {
+                    PlayerView(player: store.player, onReady: { store.holdFrame = nil })
+                        .background(Color.black)
+                        .overlay {
+                            if let img = store.holdFrame {
+                                Image(decorative: img, scale: 1).resizable().aspectRatio(contentMode: .fit)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.black)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                        .overlay { if store.project == nil { emptyState } }
+                    transport
+                }
+                .frame(minWidth: 640)
+                SidePanel(store: store)
+                    .frame(minWidth: 280, idealWidth: 340, maxWidth: 480)
+            }
+            Divider()
+            TimelineView(store: store)
+            statusBar
+        }
+        .onDrop(of: [.fileURL], isTargeted: $dropTarget) { providers in
+            guard let p = providers.first else { return false }
+            _ = p.loadObject(ofClass: URL.self) { url, _ in
+                if let url { Task { @MainActor in store.importClip(url) } }
+            }
+            return true
+        }
+        .overlay { if dropTarget { RoundedRectangle(cornerRadius: 8).stroke(Color.accentColor, lineWidth: 4).padding(4) } }
+        .alert("Something went wrong", isPresented: Binding(get: { store.errorMessage != nil }, set: { if !$0 { store.errorMessage = nil } })) {
+            Button("OK") { store.errorMessage = nil }
+        } message: { Text(store.errorMessage ?? "") }
+    }
+
+    var toolbar: some View {
+        HStack(spacing: 10) {
+            Text(store.project?.name ?? "Bang On Editor").font(.headline)
+            if let a = store.primaryAsset {
+                Text("\(a.width)×\(a.height) · \(String(format: "%.2f", a.fps)) fps").font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button { store.chooseImport() } label: { Label("Import", systemImage: "square.and.arrow.down") }
+            if store.project != nil {
+                Picker("Pacing", selection: Binding(get: { store.project?.pacing ?? .tight }, set: { store.setPacing($0) })) {
+                    ForEach(Pacing.allCases, id: \.self) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 230)
+                .help("How much of each pause to keep")
+                Button { store.undo() } label: { Image(systemName: "arrow.uturn.backward") }.disabled(!store.canUndo).help("Undo ⌘Z")
+                Button { store.redo() } label: { Image(systemName: "arrow.uturn.forward") }.disabled(!store.canRedo).help("Redo ⇧⌘Z")
+                Menu {
+                    Button("Movie — HEVC, full resolution") { store.exportMovie(.hevcHigh) }
+                    Button("Movie — ProRes 422 master") { store.exportMovie(.proResMaster) }
+                    Button("Timeline for Resolve / Premiere (OTIO)") { store.exportTimeline() }
+                } label: { Label("Export", systemImage: "square.and.arrow.up") }
+                .frame(width: 100)
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+    }
+
+    var transport: some View {
+        HStack(spacing: 14) {
+            Button { store.jumpToEdit(-1) } label: { Image(systemName: "backward.end.fill") }.help("Previous edit (↑)")
+            Button { store.step(frames: -1) } label: { Image(systemName: "backward.frame.fill") }.help("Back one frame (←)")
+            Button { store.togglePlay() } label: { Image(systemName: store.isPlaying ? "pause.fill" : "play.fill").frame(width: 18) }.help("Play / pause (space)")
+            Button { store.step(frames: 1) } label: { Image(systemName: "forward.frame.fill") }.help("Forward one frame (→)")
+            Button { store.jumpToEdit(1) } label: { Image(systemName: "forward.end.fill") }.help("Next edit (↓)")
+            Text("\(formatTime(store.currentTime, fps: store.fps))  /  \(formatTime(store.duration, fps: store.fps))")
+                .font(.system(size: 13, design: .monospaced))
+            Spacer()
+            Button { store.splitAtPlayhead() } label: { Label("Split", systemImage: "scissors") }.help("Split at playhead (S)").disabled(store.project == nil)
+            Image(systemName: "minus.magnifyingglass").foregroundStyle(.secondary)
+            Slider(value: Binding(get: { log(store.zoom) }, set: { store.zoom = exp($0) }), in: log(4)...log(800)).frame(width: 140)
+            Image(systemName: "plus.magnifyingglass").foregroundStyle(.secondary)
+        }
+        .buttonStyle(.borderless)
+        .padding(.horizontal, 12).padding(.vertical, 6)
+    }
+
+    var statusBar: some View {
+        HStack {
+            if store.busy { ProgressView().controlSize(.small) }
+            if let p = store.exportProgress { ProgressView(value: Double(p)).frame(width: 160) }
+            Text(store.status).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            Spacer()
+            Text("Space play · J K L shuttle · ← → frame · ↑ ↓ edits · S split · ⌫ delete · ⌘Z undo")
+                .font(.caption2).foregroundStyle(.tertiary)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 5)
+    }
+
+    var emptyState: some View {
+        VStack(spacing: 12) {
+            if store.busy {
+                ProgressView()
+                Text(store.status).foregroundStyle(.white)
+            } else {
+                Image(systemName: "film.stack").font(.system(size: 44)).foregroundStyle(.white.opacity(0.6))
+                Text("Drop a clip here, or").foregroundStyle(.white.opacity(0.8))
+                Button("Import Clip…") { store.chooseImport() }
+            }
+        }
+    }
+}
+
+/// AVPlayerLayer in a plain view: frame-accurate, no built-in controls.
+struct PlayerView: NSViewRepresentable {
+    let player: AVPlayer
+    var onReady: () -> Void = {}
+
+    final class LayerView: NSView {
+        let playerLayer = AVPlayerLayer()
+        var observation: NSKeyValueObservation?
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            playerLayer.videoGravity = .resizeAspect
+            playerLayer.backgroundColor = NSColor.black.cgColor
+            layer = playerLayer
+            wantsLayer = true
+        }
+        required init?(coder: NSCoder) { fatalError() }
+    }
+
+    func makeNSView(context: Context) -> LayerView {
+        let v = LayerView()
+        v.playerLayer.player = player
+        let ready = onReady
+        v.observation = v.playerLayer.observe(\.isReadyForDisplay, options: [.new]) { layer, _ in
+            if layer.isReadyForDisplay { DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { ready() } }
+        }
+        return v
+    }
+    func updateNSView(_ nsView: LayerView, context: Context) {}
+}

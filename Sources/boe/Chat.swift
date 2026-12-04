@@ -1,0 +1,90 @@
+import CutEngine
+import Foundation
+
+/// boe chat <project.json> "<what you want>" [--select A-B] [--at seconds] [--clip N]
+/// Talks to the edit agent exactly as the app does, applies the change, saves project.json and chat.json.
+/// "undo" requests pop the CLI's own undo stack (undo.json next to the project).
+func runChat(_ args: [String]) {
+    func opt(_ n: String) -> String? { args.firstIndex(of: n).flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } }
+    guard args.count >= 4 else { print("usage: boe chat <project.json> \"request\" [--select A-B] [--at s]"); exit(2) }
+    let path = args[2], request = args[3]
+    let dir = (path as NSString).deletingLastPathComponent
+    let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
+    let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]; enc.dateEncodingStrategy = .iso8601
+    guard let d = FileManager.default.contents(atPath: path), var project = try? dec.decode(Project.self, from: d),
+          let asset = project.media.first, let analysis = Analyzer(projectDir: dir).loadAnalysis(asset) else {
+        print("can't open \(path)"); exit(1)
+    }
+    let undoPath = dir + "/undo.json"
+    var undoStack = (FileManager.default.contents(atPath: undoPath).flatMap { try? dec.decode([Project].self, from: $0) }) ?? []
+
+    var selection: ClosedRange<Int>?
+    if let s = opt("--select") {
+        let parts = s.split(separator: "-").compactMap { Int($0) }
+        if parts.count == 2 { selection = parts[0]...parts[1] } else if parts.count == 1 { selection = parts[0]...parts[0] }
+    }
+    let playhead = Double(opt("--at") ?? "0") ?? 0
+    var clipID: String?
+    if let n = Int(opt("--clip") ?? ""), n >= 1, n <= project.clips.count { clipID = project.clips[n - 1].id }
+
+    var history = EditAgent.loadHistory(projectDir: dir)
+    let ctx = EditAgent.Context(project: project, analysis: analysis, playhead: playhead, selection: selection,
+                                selectedClipID: clipID, history: history)
+    let t0 = Date()
+    var answer: EditAgent.Answer
+    if let raw = opt("--ops") {
+        // Skip the AI: apply these operations directly (for testing the engine).
+        let ops = (try? JSONDecoder().decode([EditAgent.Operation].self, from: Data(raw.utf8))) ?? []
+        answer = EditAgent.Answer(reply: "(direct)", mode: "apply", operations: ops, question: nil, options: [], provider: "none")
+    } else {
+        do { answer = try EditAgent.ask(request, context: ctx) } catch { print("AI failed: \(error.localizedDescription)"); exit(1) }
+    }
+    let secs = Date().timeIntervalSince(t0)
+
+    history.append(EditAgent.Turn(role: "user", text: request))
+    var turn = EditAgent.Turn(role: "editor", text: answer.reply)
+    turn.mode = answer.mode
+    let before = project.duration
+    print(String(format: "[%@ · %.1fs · mode %@]", answer.provider, secs, answer.mode))
+    print("REPLY  \(answer.reply)")
+    if answer.mode == "apply" {
+        let out = EditAgent.apply(answer.operations, to: project, analysis: analysis)
+        if out.undo, let prev = undoStack.popLast() {
+            project = prev
+            turn.applied = ["Undid the last change"]
+        } else if EditAgent.isDrastic(before: project, after: out.project) {
+            turn.suggested = answer.operations
+            turn.text += " (That would cut more than half the edit, so I haven't applied it — say “do it” to go ahead.)"
+            print("HELD   drastic change not applied")
+        } else if !out.applied.isEmpty {
+            undoStack.append(project)
+            project = out.project
+            turn.applied = out.applied
+        }
+        if let s = out.seekWord { print("SEEK   word \(s) “\(analysis.words[s].text)”") }
+        for r in out.rejected { print("SKIPPED \(r)") }
+    } else if answer.mode == "suggest" {
+        turn.suggested = answer.operations
+    } else if answer.mode == "ask" {
+        turn.question = answer.question
+        turn.options = answer.options
+        print("ASK    \(answer.question ?? "")  options: \(answer.options)")
+    }
+    for a in turn.applied { print("DONE   \(a)") }
+    if !turn.suggested.isEmpty {
+        let preview = EditAgent.apply(turn.suggested, to: project, analysis: analysis)
+        for a in preview.applied { print("SUGGEST \(a)") }
+        print(String(format: "        would make it %.1fs (now %.1fs)", preview.project.duration, project.duration))
+    }
+    if !turn.suggested.isEmpty {
+        let pv = EditAgent.apply(turn.suggested, to: project, analysis: analysis)
+        turn.suggestedPreview = pv.applied
+        turn.suggestedDuration = pv.project.duration
+    }
+    history.append(turn)
+    EditAgent.saveHistory(history, projectDir: dir)
+    try? enc.encode(undoStack.suffix(50)).write(to: URL(fileURLWithPath: undoPath))
+    try? enc.encode(project).write(to: URL(fileURLWithPath: path))
+    print(String(format: "EDIT   %.2fs → %.2fs, %d clips", before, project.duration, project.clips.count))
+    print("CHECK  " + EditCheck.check(clips: project.clips, analysis: analysis, duration: asset.duration).description.replacingOccurrences(of: "\n", with: " | "))
+}
