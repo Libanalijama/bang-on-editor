@@ -7,6 +7,10 @@ struct SidePanel: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if store.selectedGraphic != nil {
+                GraphicInspector(store: store)
+                Divider()
+            }
             Picker("", selection: $tab) {
                 Text("Ask").tag(2)
                 Text("Clips").tag(3)
@@ -334,5 +338,53 @@ struct FlowLayout: Layout {
             x += sz.width + spacing
             lineH = max(lineH, sz.height)
         }
+    }
+}
+
+/// Edits the selected graphic. Everything here can also be done by asking.
+struct GraphicInspector: View {
+    @ObservedObject var store: EditorStore
+
+    var body: some View {
+        if let g = store.selectedGraphic {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Graphic").font(.headline)
+                    Spacer()
+                    Button { store.selectedGraphicID = nil } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.borderless).help("Done")
+                }
+                Picker("Kind", selection: Binding(get: { g.kind }, set: { v in store.editGraphic { $0.kind = v } })) {
+                    ForEach(Graphic.Kind.allCases, id: \.self) { Text($0.label).tag($0) }
+                }
+                TextField(g.kind == .stat ? "Number, e.g. 73%" : "Text", text: Binding(get: { g.text }, set: { v in store.editGraphic { $0.text = v } }))
+                TextField(g.kind == .lowerThird ? "Role" : g.kind == .quote ? "Who said it" : "Second line", text: Binding(get: { g.sub }, set: { v in store.editGraphic { $0.sub = v } }))
+                HStack {
+                    Picker("Place", selection: Binding(get: { g.place }, set: { v in store.editGraphic { $0.position = v } })) {
+                        ForEach(Graphic.Position.allCases, id: \.self) { Text($0.rawValue.replacingOccurrences(of: "_", with: " ")).tag($0) }
+                    }
+                    Picker("Motion", selection: Binding(get: { g.move }, set: { v in store.editGraphic { $0.motion = v } })) {
+                        ForEach(Graphic.Motion.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                }
+                HStack {
+                    Stepper(String(format: "%.1f s", g.duration), value: Binding(get: { g.duration }, set: { v in store.editGraphic { $0.duration = v } }), in: 0.5...30, step: 0.5)
+                    Spacer()
+                    ColorPicker("Accent", selection: Binding(
+                        get: { Color(cgColor: GraphicsRenderer.color(g.accent ?? store.project?.brand.accent ?? "#F5B700")) },
+                        set: { c in store.editGraphic { $0.accent = Self.hex(c) } }), supportsOpacity: false)
+                    if g.accent != nil {
+                        Button("Brand") { store.editGraphic { $0.accent = nil } }.help("Use the brand's accent colour")
+                    }
+                }
+            }
+            .controlSize(.small)
+            .padding(10)
+        }
+    }
+
+    static func hex(_ c: Color) -> String {
+        let n = NSColor(c).usingColorSpace(.sRGB) ?? .white
+        return String(format: "#%02X%02X%02X", Int(n.redComponent * 255), Int(n.greenComponent * 255), Int(n.blueComponent * 255))
     }
 }

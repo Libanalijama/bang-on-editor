@@ -77,6 +77,15 @@ public enum EditAgent {
         public var angle: Int?         // angle: 1-based angle number of the multicam group
         public var seconds: Double?    // dissolve length, or audio_lead (J > 0, L < 0)
         public var start: Double?      // broll: where in the B-roll clip to start (seconds)
+        // graphic / edit_graphic / brand
+        public var kind: String?
+        public var text: String?
+        public var sub: String?
+        public var position: String?
+        public var motion: String?
+        public var accent: String?
+        public var font: String?
+        public var color: String?
         public init(op: String, from: Int? = nil, to: Int? = nil, id: String? = nil, pacing: String? = nil, index: Int? = nil,
                     note: String? = nil, take: Int? = nil, clip: Int? = nil, order: [Int]? = nil, angle: Int? = nil,
                     seconds: Double? = nil, start: Double? = nil) {
@@ -242,6 +251,14 @@ public enum EditAgent {
         for (k, m) in p.markers.enumerated() {
             timeline.append("m\(k + 1): marker at word \(wordAt(m.assetId, m.source) ?? -1): \(m.note)")
         }
+        let placedG = Set(p.placedGraphics.map(\.graphic.id))
+        for (k, g) in p.graphics.enumerated() {
+            let at = wordAt(g.anchorAsset, g.anchorSource).map { "word \($0)" } ?? "?"
+            timeline.append("g\(k + 1): \(g.kind.rawValue) at \(at), \(String(format: "%.1fs", g.duration)), \(g.place.rawValue), \(g.move.rawValue)\(g.accent.map { ", accent \($0)" } ?? ""): “\(g.text)”\(g.sub.isEmpty ? "" : " / “\(g.sub)”")\(placedG.contains(g.id) ? "" : " (its moment is cut, not showing)")")
+        }
+        if !p.graphics.isEmpty || p.brand != Brand() {
+            timeline.append("Brand: font \(p.brand.font), text \(p.brand.text), accent \(p.brand.accent)")
+        }
 
         var here = "Playhead: \(formatTime(c.playhead, fps: fps)) on the edit"
         if let loc = p.locate(c.playhead), let a = an[p.clips[loc.index].assetId] {
@@ -315,6 +332,17 @@ public enum EditAgent {
         - {"op":"audio_lead","index":N,"seconds":S}: at the cut before word N, sound leads the picture by S seconds \
         (J-cut, "hear him before we see him") or trails it if S is negative (L-cut, "stay on her while he starts"); 0 resets.
         - {"op":"marker","index":N,"note":"text"} / {"op":"remove_marker","id":"m2"}: a note on the timeline at word N.
+        - {"op":"graphic","kind":K,"text":"…","sub":"…","from":A,"to":B,"position":P,"motion":M,"accent":"#RRGGBB"}: \
+        a graphic over words A..B (or "index":N with "seconds":S, default 4). K is one of: title (big centred words, \
+        sub under it), lower_third (name in text, role/title in sub; use when someone is introduced or first speaks), \
+        callout (short punchy note in a coloured box, ≤6 words), stat (a number in text like "73%" or "$1.2M" — it \
+        counts up — with what it means in sub), quote (a line worth repeating in text, who said it in sub). \
+        P: top_left, top, top_right, left, center, right, bottom_left, bottom, bottom_right (leave out for the usual \
+        place). M: fade, rise, slide, pop, wipe (leave out for the usual). accent only if asked for a colour. \
+        Write the words yourself from what is said — spell names as the editor does, keep it short, no full stops.
+        - {"op":"edit_graphic","id":"g2", then any of "kind","text","sub","position","motion","accent","seconds"}: change a graphic.
+        - {"op":"remove_graphic","id":"g2"}
+        - {"op":"brand","font":"Family Name","color":"#RRGGBB","accent":"#RRGGBB"}: the house look for all graphics.
 
         HOW TO DECIDE:
         - "this", "this bit", "here", "that line" mean the selection if there is one, otherwise the sentence at the playhead.
@@ -360,6 +388,8 @@ public enum EditAgent {
             case "remove_broll", "remove_marker": return "\(o.op) \(o.id ?? "?")"
             case "dissolve", "audio_lead": return "\(o.op) \(o.seconds ?? 0)s at \(o.index ?? -1)"
             case "marker": return "marker at \(o.index ?? -1)"
+            case "graphic": return "\(o.kind ?? "graphic") “\(o.text ?? "")”"
+            case "edit_graphic", "remove_graphic": return "\(o.op) \(o.id ?? "?")"
             default: return o.op
             }
         }.joined(separator: ", ")
@@ -537,6 +567,49 @@ public enum EditAgent {
                 guard let id = o.id, let k = Int(id.dropFirst()), k >= 1, k <= p.markers.count else { rejected.append("remove_marker \(o.id ?? "?"): no such marker"); continue }
                 p.markers.remove(at: k - 1)
                 applied.append("Removed marker m\(k)")
+            case "graphic":
+                guard let kind = Graphic.Kind(rawValue: o.kind ?? ""), let text = o.text, !text.isEmpty else {
+                    rejected.append("graphic: needs a kind and words"); continue
+                }
+                let r = range(o) ?? o.index.flatMap { i in i >= 0 && i < n ? i...i : nil }
+                guard let r else { rejected.append("graphic: needs a place (words or index)"); continue }
+                let first = sw.entries[r.lowerBound], last = sw.entries[r.upperBound]
+                guard let t0 = p.timelineTime(asset: first.assetId, source: first.word.start) else {
+                    rejected.append("graphic at word \(r.lowerBound): that moment is cut"); continue
+                }
+                var len = o.seconds ?? 4
+                if o.seconds == nil, r.count > 1, let t1 = p.timelineTime(asset: last.assetId, source: max(first.word.start, last.word.end - 0.01)) {
+                    len = max(2, t1 - t0 + 0.3)
+                }
+                let g = Graphic(kind: kind, text: text, sub: o.sub ?? "", anchorAsset: first.assetId, anchorSource: first.word.start,
+                                duration: len, position: o.position.flatMap(Graphic.Position.init), motion: o.motion.flatMap(Graphic.Motion.init),
+                                accent: o.accent)
+                ProjectEditor.addGraphic(&p, g)
+                mark(first.assetId, first.word.start)
+                applied.append(String(format: "%@ “%@” at word %d (%.1fs)", kind.label, text, r.lowerBound, min(30, len)))
+            case "edit_graphic", "remove_graphic":
+                guard let id = o.id, let k = Int(id.dropFirst()), k >= 1, k <= p.graphics.count else { rejected.append("\(o.op) \(o.id ?? "?"): no such graphic"); continue }
+                let g = p.graphics[k - 1]
+                mark(g.anchorAsset, g.anchorSource)
+                if o.op == "remove_graphic" {
+                    ProjectEditor.removeGraphic(&p, id: g.id)
+                    applied.append("Removed \(g.kind.label.lowercased()) g\(k) “\(g.text)”"); continue
+                }
+                ProjectEditor.updateGraphic(&p, id: g.id) { x in
+                    if let v = o.kind.flatMap(Graphic.Kind.init) { x.kind = v }
+                    if let v = o.text { x.text = v }
+                    if let v = o.sub { x.sub = v }
+                    if let v = o.position.flatMap(Graphic.Position.init) { x.position = v }
+                    if let v = o.motion.flatMap(Graphic.Motion.init) { x.motion = v }
+                    if let v = o.accent { x.accent = v.isEmpty ? nil : v }
+                    if let v = o.seconds { x.duration = v }
+                }
+                applied.append("Changed g\(k) “\(p.graphics[k - 1].text)”")
+            case "brand":
+                if let f = o.font, !f.isEmpty { p.brand.font = f }
+                if let c = o.color, !c.isEmpty { p.brand.text = c }
+                if let a = o.accent, !a.isEmpty { p.brand.accent = a }
+                applied.append("Brand: \(p.brand.font), text \(p.brand.text), accent \(p.brand.accent)")
             case "undo":
                 undo = true
             default:

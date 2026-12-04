@@ -133,7 +133,7 @@ signing it off on real footage.
 | 3 ✅ | **All your footage** | Many clips per project (bins); transcribes all of them; picks the best take of each line across takes and days; assembles the story; script import to cut against | 2× |
 | 4 ✅ | **Multicam** | Sync angles by their audio (and timecode when present); auto-cut to whoever is speaking; switch angles on the timeline and by asking ("stay on the wide here") | 2–3× |
 | 5 ✅ | **Proper timeline** | Multiple video and audio tracks; B-roll on V2; move/ripple/roll edits; J and L cuts; transitions; markers | 2× |
-| 6 | **Original graphics** | Titles, lower thirds, animated stats and callouts built from scratch for each request (HyperFrames/GSAP from HyperCut), rendered and placed on the timeline, editable afterwards | 2–3× |
+| 6 ✅ | **Original graphics** | Titles, lower thirds, animated stats and callouts built from scratch for each request (HyperFrames/GSAP from HyperCut), rendered and placed on the timeline, editable afterwards | 2–3× |
 | 7 | **Sound and captions** | Music with ducking under speech, broadcast loudness, sound effects, caption generation and styling | 1.5× |
 | 8 | **Style and references** | "Cut it like this video": analyse a reference's pacing, shot length and graphics style and apply it | 1.5× |
 | 9 | **Real-world scale** | Hours of 4K; proxies for smooth playback; background analysis; crash safety and project versions; speed and memory | 2× |
@@ -153,10 +153,26 @@ signing it off on real footage.
 - The .otio hasn't been opened in Resolve/Premiere yet; check it before relying on it.
 - B-roll is placed full-frame (scaled to fit); no picture-in-picture or position controls.
 
-### Stage 6 plan (next): original graphics
-1. Titles, lower thirds, callouts and animated stats generated per request (HyperFrames/GSAP), rendered to alpha video.
-2. Placed on the overlay track pinned to the story like B-roll, editable by asking ("make the lower third say …").
-3. Brand defaults for Bang On (fonts, colours) set once.
+### Stage 6 done: original graphics
+- Five graphic kinds, drawn natively (Core Animation): **title**, **lower third**, **callout**, **stat** (the number counts up, keeping "$", "%", decimals and commas), **quote** (darkens the frame behind it).
+- Each has a place (9 positions), a motion (fade, rise, slide, pop, wipe), a length and an accent colour; all start from the project's **brand** (font, text colour, accent; default Avenir Next, white, #F5B700).
+- Pinned to a moment of the footage like B-roll, so they move with the edit. New **G lane** above V2: click to select, drag to move, ⌫ to remove. Selecting one opens an editor at the top of the side panel (kind, text, second line, place, motion, length, accent).
+- Timeline ▸ Add Graphic at Playhead ▸ (kind). Ask: "lower third for Raphae, host of OSPOD when he first talks", "put 100% commitment up as a stat", "make g2 slide in from the right", "brand font Futura, accent #E63946".
+- The same layers play over the preview (in sync with the player) and are burnt into the export, so what you see is what renders.
+- The .otio gets a yellow ranged marker per graphic (kind and text), since OTIO can't carry them.
+- Fixed on the way: with graphics on, Apple's burn-in drew untouched shots as white; shots are now always composited when graphics are present.
+- 2 new tests (35 in total).
+
+**Not done / gaps**
+- Graphics are designed from a set of five layouts with parameters, not freely generated designs per request (the HyperFrames/HTML route). That route needs a headless browser renderer and alpha video; worth adding later for one-off designs.
+- No alpha (ProRes 4444) export of graphics for Resolve/Premiere yet; they only exist burnt into the movie.
+- Only the brand's font family; no logo, image or per-graphic font.
+- Long text wraps but isn't shrunk to fit; very long lower thirds get wide.
+
+### Stage 7 plan (next): sound and captions
+1. Music bed with ducking under speech; broadcast loudness (−14/−16 LUFS) on export.
+2. Sound effects placed by asking.
+3. Captions from the transcript (word-timed), styled from the brand, burnt in or exported as SRT.
 
 ### Biggest risks
 1. "High-end" is taste, not a feature: it needs tuning on real footage over weeks, after the build.
@@ -173,3 +189,4 @@ signing it off on real footage.
 | Stage 4 | ~18 min | 16% (28→44%) | 2% (17→19%) |
 | Stage 4 fixes | ~15 min of work (plus an SSD disconnect) | 4% (44→48%) | 1% (19→20%) |
 | Stage 5 | ~10 min | 10% (48→58%) | 1% (20→21%) |
+| Stage 6 | ~10 min | 8% (58→66%) | 1% (21→22%) |

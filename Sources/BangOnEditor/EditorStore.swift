@@ -17,6 +17,11 @@ final class EditorStore: ObservableObject {
     @Published var isPlaying = false
     @Published var selectedClipID: String?
     @Published var selectedOverlayID: String?
+    @Published var selectedGraphicID: String?
+    /// The graphics as Core Animation layers at the movie's size, played over the preview in sync.
+    @Published var graphicsLayer: CALayer?
+    @Published var renderSize = CGSize(width: 1920, height: 1080)
+    private var lastGraphicEdit: (id: String, at: Date)?
     @Published var selectedWords: ClosedRange<Int>?
     @Published var zoom: Double = 40          // timeline pixels per second
     @Published var exportProgress: Float?
@@ -245,6 +250,8 @@ final class EditorStore: ObservableObject {
             item.audioMix = b.audioMix
             item.videoComposition = b.videoComposition
             player.replaceCurrentItem(with: item)
+            renderSize = b.renderSize
+            refreshGraphics()
             seek(min(t, max(0, p.duration - frame)))
             // The layer reports the new frame and clears the held one; this is only a backstop.
             let token = UUID()
@@ -423,6 +430,63 @@ final class EditorStore: ObservableObject {
         guard let p = project, let loc = p.locate(currentTime) else { return }
         let c = p.clips[loc.index]
         change("Marker added. ⌘Z to undo.") { q, _ in ProjectEditor.addMarker(&q, asset: c.assetId, source: loc.source, note: "Marker \(q.markers.count + 1)") }
+    }
+
+    // MARK: - Graphics
+
+    func refreshGraphics() {
+        guard let p = project else { graphicsLayer = nil; return }
+        graphicsLayer = p.graphics.isEmpty ? nil : GraphicsRenderer.layer(p, size: renderSize)
+    }
+
+    var selectedGraphic: Graphic? { project?.graphics.first { $0.id == selectedGraphicID } }
+
+    /// Graphics don't change the cut, so editing one only redraws the graphics (no new composition).
+    private func graphicsChange(_ message: String, undoStep: Bool = true, _ f: (inout Project) -> Void) {
+        guard var p = project else { return }
+        if undoStep { checkpoint() }
+        f(&p)
+        project = p
+        save()
+        status = message
+        refreshGraphics()
+    }
+
+    func addGraphic(_ kind: Graphic.Kind) {
+        guard let p = project, let loc = p.locate(currentTime) else { return }
+        let c = p.clips[loc.index]
+        let text: String = switch kind {
+        case .title: "Title"
+        case .lowerThird: "Name"
+        case .callout: "Callout"
+        case .stat: "100%"
+        case .quote: "A line worth repeating"
+        }
+        let sub = kind == .lowerThird ? "Role" : kind == .stat ? "what it means" : ""
+        let g = Graphic(kind: kind, text: text, sub: sub, anchorAsset: c.assetId, anchorSource: loc.source, duration: 4)
+        graphicsChange("\(kind.label) added at the playhead. Edit it on the right; ⌘Z to undo.") { ProjectEditor.addGraphic(&$0, g) }
+        selectedGraphicID = g.id
+        selectedOverlayID = nil; selectedClipID = nil
+    }
+
+    /// Changes the selected graphic. Typing in a field coalesces into one undo step.
+    func editGraphic(_ f: @escaping (inout Graphic) -> Void) {
+        guard let id = selectedGraphicID else { return }
+        let fresh = lastGraphicEdit.map { $0.id != id || Date().timeIntervalSince($0.at) > 1.5 } ?? true
+        lastGraphicEdit = (id, Date())
+        graphicsChange("Graphic changed. ⌘Z to undo.", undoStep: fresh) { ProjectEditor.updateGraphic(&$0, id: id, f) }
+    }
+
+    func moveGraphic(_ id: String, to t: Double) {
+        guard let p = project, let loc = p.locate(max(0, min(p.duration - 0.05, t))) else { return }
+        let c = p.clips[loc.index]
+        graphicsChange("Moved graphic. ⌘Z to undo.") { ProjectEditor.updateGraphic(&$0, id: id) { $0.anchorAsset = c.assetId; $0.anchorSource = loc.source } }
+    }
+
+    func removeSelectedGraphic() {
+        guard let id = selectedGraphicID else { return }
+        selectedGraphicID = nil
+        graphicsChange("Removed graphic. ⌘Z to undo.") { ProjectEditor.removeGraphic(&$0, id: id) }
     }
 
     func deleteSelectedClip() {
@@ -848,7 +912,8 @@ final class EditorStore: ObservableObject {
             case 126: jumpToEdit(-1); return nil                                // ↑
             case 125: jumpToEdit(1); return nil                                 // ↓
             case 51, 117:                                                       // delete
-                if selectedOverlayID != nil { removeSelectedOverlay() }
+                if selectedGraphicID != nil { removeSelectedGraphic() }
+                else if selectedOverlayID != nil { removeSelectedOverlay() }
                 else if selectedWords != nil { removeSelectedWords() } else { deleteSelectedClip() }
                 return nil
             default: break

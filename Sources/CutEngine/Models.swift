@@ -271,6 +271,9 @@ public struct Project: Codable {
     public var broll: Set<String> = []
     public var cutStyles: [CutStyle] = []
     public var markers: [Marker] = []
+    /// Graphics over the edit (titles, lower thirds, …) and the house look they start from.
+    public var graphics: [Graphic] = []
+    public var brand = Brand()
 
     public init(name: String, media: [MediaAsset], clips: [Clip], removed: [RemovedRange], pacing: Pacing) {
         self.name = name; self.media = media; self.clips = clips; self.removed = removed; self.pacing = pacing
@@ -278,7 +281,7 @@ public struct Project: Codable {
 
     enum CodingKeys: String, CodingKey {
         case version, name, media, clips, removed, pacing, notes, createdAt, updatedAt
-        case manualRemovals, restored, splits, findings, aiProvider, aiError, order, takeGroups, excluded, multicam, overlays, broll, cutStyles, markers
+        case manualRemovals, restored, splits, findings, aiProvider, aiError, order, takeGroups, excluded, multicam, overlays, broll, cutStyles, markers, graphics, brand
         // Stage 1–2 files (one clip): read and converted, never written.
         case restoredSpans, splitPoints
     }
@@ -308,6 +311,8 @@ public struct Project: Codable {
         broll = try c.decodeIfPresent(Set<String>.self, forKey: .broll) ?? []
         cutStyles = try c.decodeIfPresent([CutStyle].self, forKey: .cutStyles) ?? []
         markers = try c.decodeIfPresent([Marker].self, forKey: .markers) ?? []
+        graphics = try c.decodeIfPresent([Graphic].self, forKey: .graphics) ?? []
+        brand = try c.decodeIfPresent(Brand.self, forKey: .brand) ?? Brand()
         if let first = media.first?.id {
             if let old = try c.decodeIfPresent([TimeSpan].self, forKey: .restoredSpans), !old.isEmpty { restored[first, default: []] += old }
             if let old = try c.decodeIfPresent([Double].self, forKey: .splitPoints), !old.isEmpty { splits[first, default: []] += old }
@@ -327,6 +332,7 @@ public struct Project: Codable {
         try c.encode(multicam, forKey: .multicam)
         try c.encode(overlays, forKey: .overlays); try c.encode(broll, forKey: .broll)
         try c.encode(cutStyles, forKey: .cutStyles); try c.encode(markers, forKey: .markers)
+        try c.encode(graphics, forKey: .graphics); try c.encode(brand, forKey: .brand)
     }
 
     /// Clips in story order (excluded ones and the extra angles of multicam groups left out).

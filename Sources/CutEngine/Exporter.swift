@@ -67,7 +67,7 @@ public enum CompositionBuilder {
         return out
     }
 
-    public static func build(_ project: Project) async throws -> Built {
+    public static func build(_ project: Project, compositeAlways: Bool = false) async throws -> Built {
         let comp = AVMutableComposition()
         func track(_ t: AVMediaType) throws -> AVMutableCompositionTrack {
             guard let x = comp.addMutableTrack(withMediaType: t, preferredTrackID: kCMPersistentTrackID_Invalid) else {
@@ -165,6 +165,9 @@ public enum CompositionBuilder {
             ins.layerInstructions = here.map { l in
                 let li = AVMutableVideoCompositionLayerInstruction(assetTrack: l.track)
                 li.setTransform(l.tf, at: ct(a))
+                // A lone untouched shot is passed straight through as the camera's own frame, which the
+                // Core Animation burn-in draws as white. A 0.1% opacity change makes it composite normally.
+                if compositeAlways { li.setOpacity(0.999, at: ct(a)) }
                 if !l.top, l.fadeOut > 0, here.filter({ !$0.top }).count > 1, l.to - l.fadeOut <= a + 1e-6 {
                     let s0 = l.to - l.fadeOut
                     let o0 = Float(1 - (a - s0) / l.fadeOut), o1 = Float(1 - (b - s0) / l.fadeOut)
@@ -206,13 +209,22 @@ public enum Exporter {
 
     /// Renders the timeline at the source's own resolution and frame rate.
     public static func exportMovie(_ project: Project, to path: String, preset: Preset, progress: @escaping (Float) -> Void) async throws {
-        let built = try await CompositionBuilder.build(project)
+        let built = try await CompositionBuilder.build(project, compositeAlways: !project.placedGraphics.isEmpty)
         let url = URL(fileURLWithPath: path)
         try? FileManager.default.removeItem(at: url)
         guard let session = AVAssetExportSession(asset: built.composition, presetName: preset.avPreset) else {
             throw EngineError.other("This Mac can't export with \(preset.label)")
         }
         session.audioMix = built.audioMix
+        if let vc = built.videoComposition, !project.placedGraphics.isEmpty {
+            // Graphics are burnt in by Core Animation, from the same layers the preview plays.
+            let size = vc.renderSize
+            let parent = CALayer(), video = CALayer()
+            parent.frame = CGRect(origin: .zero, size: size); video.frame = parent.frame
+            parent.addSublayer(video)
+            parent.addSublayer(GraphicsRenderer.layer(project, size: size))
+            vc.animationTool = AVVideoCompositionCoreAnimationTool(postProcessingAsVideoLayer: video, in: parent)
+        }
         session.videoComposition = built.videoComposition
         session.outputURL = url
         session.outputFileType = .mov
@@ -296,11 +308,18 @@ public enum Exporter {
             t = start + len
         }
         // Markers on V1, at their place in the edit.
-        let markers: [[String: Any]] = project.markers.compactMap { m in
+        var markers: [[String: Any]] = project.markers.compactMap { m in
             project.timelineTime(asset: m.assetId, source: m.source).map { at in
                 ["OTIO_SCHEMA": "Marker.2", "name": m.note, "color": "RED", "comment": m.note, "metadata": [:] as [String: Any],
                  "marked_range": ["OTIO_SCHEMA": "TimeRange.1", "start_time": rt((at * rate0).rounded(), rate0), "duration": rt(0, rate0)]]
             }
+        }
+        // Graphics don't travel in OTIO; a ranged marker shows where each one goes and what it says.
+        markers += project.placedGraphics.map { g, at in
+            let note = "\(g.kind.label): \(g.text)" + (g.sub.isEmpty ? "" : " / \(g.sub)")
+            return ["OTIO_SCHEMA": "Marker.2", "name": note, "color": "YELLOW", "comment": note, "metadata": [:] as [String: Any],
+                    "marked_range": ["OTIO_SCHEMA": "TimeRange.1", "start_time": rt((at * rate0).rounded(), rate0),
+                                     "duration": rt((min(g.duration, project.duration - at) * rate0).rounded(), rate0)]]
         }
         func track(_ name: String, _ kind: String, _ children: [[String: Any]], markers: [[String: Any]] = []) -> [String: Any] {
             ["OTIO_SCHEMA": "Track.1", "name": name, "kind": kind, "children": children,

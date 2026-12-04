@@ -8,7 +8,7 @@ struct TimelineView: View {
     @ObservedObject var store: EditorStore
     @State private var drag: DragMode?
 
-    enum DragMode { case scrub, trim(clipID: String, left: Bool, startX: CGFloat), overlay(id: String, start: Double, startX: CGFloat) }
+    enum DragMode { case scrub, trim(clipID: String, left: Bool, startX: CGFloat), overlay(id: String, start: Double, startX: CGFloat, graphic: Bool) }
     @State private var overlayShift: (id: String, dx: CGFloat)?
 
     static let ruler: CGFloat = 24
@@ -16,8 +16,11 @@ struct TimelineView: View {
     static let audio: CGFloat = 58
     static let gap: CGFloat = 4
     static let broll: CGFloat = 26          // V2 lane above the story
+    static let gfx: CGFloat = 22            // graphics lane above B-roll
+    static var brollTop: CGFloat { ruler + gfx + gap }
+    static var videoTop: CGFloat { brollTop + broll + gap }
     static let leftPad: CGFloat = 12
-    static var height: CGFloat { ruler + broll + gap + video + gap + audio + 10 }
+    static var height: CGFloat { ruler + gfx + gap + broll + gap + video + gap + audio + 10 }
 
     var body: some View {
         GeometryReader { geo in
@@ -63,8 +66,9 @@ struct TimelineView: View {
         }
 
         var start = 0.0
-        let bY = Self.ruler
-        let vY = Self.ruler + Self.broll + Self.gap
+        let gY = Self.ruler
+        let bY = Self.brollTop
+        let vY = Self.videoTop
         let aY = vY + Self.video + Self.gap
         for (i, c) in clips.enumerated() {
             let analysis = store.analyses[c.assetId]
@@ -137,6 +141,17 @@ struct TimelineView: View {
             inner.draw(Text(store.project?.asset(o.assetId)?.fileName ?? "B-roll").font(.system(size: 10, weight: .medium)).foregroundColor(.white),
                        at: CGPoint(x: r.minX + 5, y: r.midY), anchor: .leading)
         }
+        // Graphics lane.
+        for (gr, s) in store.project?.placedGraphics ?? [] {
+            let dx = overlayShift?.id == gr.id ? overlayShift!.dx : 0
+            let r = CGRect(x: x(s) + dx, y: gY + 2, width: max(4, CGFloat(gr.duration) * CGFloat(store.zoom) - 1), height: Self.gfx - 4)
+            let sel = gr.id == store.selectedGraphicID
+            ctx.fill(Path(roundedRect: r, cornerRadius: 4), with: .color(sel ? Color(red: 0.75, green: 0.5, blue: 1) : Color(red: 0.5, green: 0.3, blue: 0.8)))
+            var inner = ctx
+            inner.clip(to: Path(r.insetBy(dx: 4, dy: 0)))
+            inner.draw(Text("\(gr.kind.label): \(gr.text)").font(.system(size: 10, weight: .medium)).foregroundColor(.white),
+                       at: CGPoint(x: r.minX + 5, y: r.midY), anchor: .leading)
+        }
         // Dissolves (a bow-tie on the cut) and J/L cuts (the sound's own edge on A1).
         var cutAt = 0.0
         for (i, c) in clips.enumerated() {
@@ -168,6 +183,7 @@ struct TimelineView: View {
             ctx.draw(Text(m.note).font(.system(size: 9)).foregroundColor(.red), at: CGPoint(x: px + 11, y: 7), anchor: .leading)
         }
         // Track labels
+        ctx.draw(Text("G").font(.system(size: 9, weight: .bold)).foregroundColor(.white.opacity(0.5)), at: CGPoint(x: 2, y: gY + 6), anchor: .leading)
         ctx.draw(Text("V2").font(.system(size: 9, weight: .bold)).foregroundColor(.white.opacity(0.5)), at: CGPoint(x: 2, y: bY + 6), anchor: .leading)
         ctx.draw(Text("V1").font(.system(size: 9, weight: .bold)).foregroundColor(.white.opacity(0.5)), at: CGPoint(x: 2, y: vY + 6), anchor: .leading)
         ctx.draw(Text("A1").font(.system(size: 9, weight: .bold)).foregroundColor(.white.opacity(0.5)), at: CGPoint(x: 2, y: aY + 6), anchor: .leading)
@@ -185,21 +201,23 @@ struct TimelineView: View {
                     store.seek(t(g.location.x))
                 case .trim(let id, let left, let sx):
                     store.trimPreview(clipID: id, leftEdge: left, delta: Double(g.location.x - sx) / store.zoom)
-                case .overlay(let id, _, let sx):
+                case .overlay(let id, _, let sx, _):
                     overlayShift = (id, g.location.x - sx)
                 case .none: break
                 }
             }
             .onEnded { g in
                 if case .trim(let id, _, _) = drag { store.commitTrim(clipID: id) }
-                else if case .overlay(let id, let s, let sx) = drag {
+                else if case .overlay(let id, let s, let sx, let isGraphic) = drag {
                     overlayShift = nil
-                    if abs(g.location.x - sx) >= 3 { store.moveOverlay(id, to: s + Double(g.location.x - sx) / store.zoom) }
+                    let to = s + Double(g.location.x - sx) / store.zoom
+                    if abs(g.location.x - sx) >= 3 { isGraphic ? store.moveGraphic(id, to: to) : store.moveOverlay(id, to: to) }
                 }
                 else if case .scrub = drag, abs(g.translation.width) < 3, g.startLocation.y > Self.ruler {
                     // A click on a clip selects it.
-                    store.selectedClipID = g.startLocation.y > Self.ruler + Self.broll ? clipID(at: g.startLocation.x) : nil
+                    store.selectedClipID = g.startLocation.y > Self.videoTop ? clipID(at: g.startLocation.x) : nil
                     store.selectedOverlayID = nil
+                    store.selectedGraphicID = nil
                     store.selectedWords = nil
                 }
                 drag = nil
@@ -219,12 +237,21 @@ struct TimelineView: View {
     func beginDrag(at p: CGPoint) -> DragMode {
         guard p.y > Self.ruler else { return .scrub }
         // V2 lane: grab a B-roll shot to select and move it.
-        if p.y <= Self.ruler + Self.broll {
+        if p.y < Self.brollTop {
+            let time = t(p.x)
+            if let (gr, s) = store.project?.placedGraphics.last(where: { time >= $0.start && time < $0.start + $0.graphic.duration }) {
+                store.selectedGraphicID = gr.id
+                store.selectedOverlayID = nil; store.selectedClipID = nil
+                return .overlay(id: gr.id, start: s, startX: p.x, graphic: true)
+            }
+            return .scrub
+        }
+        if p.y < Self.videoTop {
             let time = t(p.x)
             if let (o, s) = store.project?.placedOverlays.last(where: { time >= $0.start && time < $0.start + $0.overlay.duration }) {
                 store.selectedOverlayID = o.id
-                store.selectedClipID = nil
-                return .overlay(id: o.id, start: s, startX: p.x)
+                store.selectedClipID = nil; store.selectedGraphicID = nil
+                return .overlay(id: o.id, start: s, startX: p.x, graphic: false)
             }
             return .scrub
         }

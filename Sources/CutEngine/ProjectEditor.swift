@@ -159,6 +159,26 @@ public enum ProjectEditor {
     public static func removeOverlay(_ p: inout Project, id: String) { p.overlays.removeAll { $0.id == id } }
 
     /// Moves a B-roll shot to start at a new moment of the main footage.
+    // MARK: Graphics (Stage 6). Pinned like B-roll; they don't change the edit, so no replan.
+
+    @discardableResult
+    public static func addGraphic(_ p: inout Project, _ g: Graphic) -> String {
+        var g = g
+        g.duration = max(0.5, min(30, g.duration))
+        p.graphics.append(g)
+        return g.id
+    }
+
+    public static func updateGraphic(_ p: inout Project, id: String, _ change: (inout Graphic) -> Void) {
+        guard let i = p.graphics.firstIndex(where: { $0.id == id }) else { return }
+        change(&p.graphics[i])
+        p.graphics[i].duration = max(0.5, min(30, p.graphics[i].duration))
+    }
+
+    public static func removeGraphic(_ p: inout Project, id: String) {
+        p.graphics.removeAll { $0.id == id }
+    }
+
     public static func moveOverlay(_ p: inout Project, id: String, anchorAsset: String, anchorSource: Double) {
         guard let i = p.overlays.firstIndex(where: { $0.id == id }) else { return }
         p.overlays[i].anchorAsset = anchorAsset; p.overlays[i].anchorSource = anchorSource

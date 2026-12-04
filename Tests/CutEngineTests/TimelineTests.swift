@@ -58,3 +58,29 @@ final class TimelineTests: XCTestCase {
         XCTAssertEqual(p.timelineTime(asset: m.assetId, source: m.source) ?? -1, 15, accuracy: 1e-9)
     }
 }
+
+/// Stage 6: graphics pinned to the story, count-up text, layers built for every kind.
+final class GraphicsTests: XCTestCase {
+    func testGraphicFollowsTheEditAndRendersEveryKind() {
+        var p = TimelineTests().project()
+        for (i, k) in Graphic.Kind.allCases.enumerated() {
+            ProjectEditor.addGraphic(&p, Graphic(kind: k, text: "Test \(i) 42%", sub: "sub", anchorAsset: "a", anchorSource: 31 + Double(i), duration: 3))
+        }
+        XCTAssertEqual(p.placedGraphics.first?.start ?? -1, 11, accuracy: 1e-9)
+        p.clips[0].srcIn = 15
+        XCTAssertEqual(p.placedGraphics.first?.start ?? -1, 6, accuracy: 1e-9, "moves with a cut earlier in the story")
+        let root = GraphicsRenderer.layer(p, size: CGSize(width: 1920, height: 1080))
+        XCTAssertEqual(root.sublayers?.count, Graphic.Kind.allCases.count)
+        // Survives saving.
+        let back = try! JSONDecoder().decode(Project.self, from: JSONEncoder().encode(p))
+        XCTAssertEqual(back.graphics, p.graphics)
+        XCTAssertEqual(back.brand, p.brand)
+    }
+
+    func testCountUpKeepsPrefixSuffixAndDecimals() {
+        let f = GraphicsRenderer.countFrames("$1.25M")
+        XCTAssertEqual(f.first, "$0.00M"); XCTAssertEqual(f.last, "$1.25M")
+        XCTAssertEqual(GraphicsRenderer.countFrames("12,500 fans").last, "12,500 fans")
+        XCTAssertEqual(GraphicsRenderer.countFrames("No number"), ["No number"])
+    }
+}
