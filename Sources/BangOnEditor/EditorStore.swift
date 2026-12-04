@@ -468,6 +468,33 @@ final class EditorStore: ObservableObject {
         seek(t)
     }
 
+    /// Takes the sound and transcript from another camera (transcribing it first if needed). Edits carry over.
+    func useForSound(_ angle: String, in group: String) {
+        guard let dir = projectDir, let m = project?.asset(angle) else { return }
+        busy = true
+        let pacing = project?.pacing ?? .tight
+        Task {
+            let analyzer = Analyzer(projectDir: dir)
+            analyzer.progress = { stage in Task { @MainActor in self.status = "\(m.fileName): " + stage.rawValue + "…" } }
+            do {
+                let out = try await analyzer.analyze(path: m.path, pacing: pacing, transcribe: true)
+                analyses[angle] = out.analysis
+                guard var p = project else { busy = false; return }
+                checkpoint()
+                ProjectEditor.setSoundAngle(&p, analyses, group: group, to: angle, findings: out.flubs.findings)
+                let an = analyses
+                p = await Task.detached { var q = p; Multicam.prepare(&q, an, analyzer: analyzer); return q }.value
+                ProjectEditor.replan(&p, an)
+                project = p
+                busy = false
+                afterEdit("Sound now from \(m.fileName); your edits carried over. ⌘Z to undo.")
+            } catch {
+                busy = false
+                errorMessage = "Couldn't use \(m.fileName) for sound: \(error.localizedDescription)"
+            }
+        }
+    }
+
     /// Syncs the cameras again and redoes the automatic angle choice (your angle picks are kept).
     func resyncCameras() {
         guard let p0 = project, let dir = projectDir else { return }

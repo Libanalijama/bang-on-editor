@@ -111,3 +111,26 @@ final class MulticamTests: XCTestCase {
         XCTAssertEqual(back.clips.first?.videoAsset, "a")
     }
 }
+
+extension MulticamTests {
+    func testChangingSoundCameraKeepsTheEdits() {
+        let words = (0..<20).map { Word(text: "w\($0)", start: Double($0) * 0.5 + 0.1, end: Double($0) * 0.5 + 0.4) }
+        var a = analysis("a", [Float](repeating: -30, count: 1500), words: words); a.speech = [TimeSpan(0, 12)]
+        // Camera b started 2 s later: the same words 2 s earlier in its own time.
+        var b = analysis("b", [Float](repeating: -30, count: 1500), words: words.map { Word(text: $0.text, start: $0.start - 2 + 2.5, end: $0.end - 2 + 2.5) })
+        b.speech = [TimeSpan(0, 12)]
+        b.words = words.map { Word(text: $0.text, start: $0.start - 2, end: $0.end - 2) }.filter { $0.start >= 0 }
+        let an = ["a": a, "b": b]
+        var p = Project(name: "t", media: [asset("a", 15), asset("b", 15)], clips: [], removed: [], pacing: .tight)
+        p.multicam = [MulticamGroup(id: "g", audio: "a", angles: [Angle(assetId: "a", offset: 0, score: 1), Angle(assetId: "b", offset: 2, score: 0.9)])]
+        ProjectEditor.replan(&p, an)
+        ProjectEditor.removeSource(&p, an, asset: "a", TimeSpan(6, 7), note: "test")
+        ProjectEditor.setSoundAngle(&p, an, group: "g", to: "b", findings: [])
+        XCTAssertEqual(p.multicam[0].audio, "b")
+        XCTAssertEqual(p.manualRemovals.first?.assetId, "b")
+        XCTAssertEqual(p.manualRemovals.first?.span.start ?? 0, 4, accuracy: 1e-9, "the cut moved to b's own time")
+        XCTAssertEqual(p.multicam[0].angle("a")?.offset ?? 0, -2, accuracy: 1e-9)
+        XCTAssertTrue(p.clips.allSatisfy { $0.assetId == "b" })
+        XCTAssertFalse(p.clips.contains { $0.srcIn < 4.5 && $0.srcOut > 4.5 }, "the cut part stays cut")
+    }
+}

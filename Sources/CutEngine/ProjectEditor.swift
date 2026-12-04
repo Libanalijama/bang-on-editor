@@ -118,6 +118,31 @@ public enum ProjectEditor {
         replan(&p, an)
     }
 
+    /// Multicam: takes the sound (and transcript) from another camera of the group. The new camera must be
+    /// transcribed already. Every edit made so far moves over to the new camera's own time, so the cut stays
+    /// the same; the automatic angle choice is redone by the caller (it needs the faces).
+    public static func setSoundAngle(_ p: inout Project, _ an: Analyses, group: String, to angle: String, findings: [FlubDetector.Finding]) {
+        guard let gi = p.multicam.firstIndex(where: { $0.id == group }), let new = p.multicam[gi].angle(angle),
+              angle != p.multicam[gi].audio, an[angle]?.transcribed != false else { return }
+        let old = p.multicam[gi].audio, d = new.offset          // new time = old time − d
+        func move(_ s: TimeSpan) -> TimeSpan { TimeSpan(s.start - d, s.end - d) }
+        p.manualRemovals = p.manualRemovals.map { r in
+            guard r.assetId == old else { return r }
+            var c = r; c.assetId = angle; c.span = move(r.span); return c
+        }
+        if let r = p.restored.removeValue(forKey: old) { p.restored[angle] = r.map(move) }
+        if let s = p.splits.removeValue(forKey: old) { p.splits[angle] = s.map { $0 - d } }
+        p.findings[angle] = findings
+        p.order = p.order.map { $0 == old ? angle : $0 }
+        var g = p.multicam[gi]
+        g.audio = angle
+        g.angles = g.angles.map { a in var b = a; b.offset = a.offset - d; return b }
+        g.overrides = g.overrides.map { AngleOverride(span: move($0.span), angle: $0.angle) }
+        g.auto = g.auto.map { AngleCut(at: $0.at - d, angle: $0.angle) }
+        p.multicam[gi] = g
+        matchTakes(&p, an)
+    }
+
     /// Story order from the camera: timecode where both clips have it, otherwise file name.
     public static func defaultOrder(_ media: [MediaAsset]) -> [String] {
         media.sorted { x, y in

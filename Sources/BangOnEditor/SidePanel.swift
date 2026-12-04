@@ -200,6 +200,10 @@ struct ClipsView: View {
                             .font(.caption2).foregroundStyle(.secondary)
                     }
                     Spacer()
+                    if a.assetId != g.audio {
+                        Button("Use for sound") { store.useForSound(a.assetId, in: g.id) }.controlSize(.small).disabled(store.busy)
+                            .help("Take the sound and transcript from this camera instead; your edits carry over")
+                    }
                     Button("Show here") { store.switchAngle(k + 1) }.controlSize(.small)
                         .disabled(here?.group.id != g.id || onScreen == a.assetId)
                         .help("Use this camera for the shot under the playhead (key \(k + 1))")

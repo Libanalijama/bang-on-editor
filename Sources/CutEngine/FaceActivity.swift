@@ -43,18 +43,31 @@ public enum FaceActivity {
     static let maxStep = 0.05
 
     /// Measures a whole file. `progress` gets 0…1.
-    public static func measure(path: String, duration: Double, fps: Double = 10, width: Int = 960,
+    public static func measure(path: String, duration: Double, fps: Double = 10, width maxWidth: Int = 1280,
                                progress: ((Double) -> Void)? = nil) throws -> Track {
         let ffmpeg = try Tools.require("ffmpeg")
         // Height from the file's shape, kept even.
         let probe = try? run(try Tools.require("ffprobe"), ["-v", "error", "-select_streams", "v:0", "-show_entries",
                                                            "stream=width,height", "-of", "csv=p=0", path])
         let wh = (probe?.stdout ?? "").trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ",").compactMap { Int($0) }
+        // Full resolution up to 1280 wide: lips need the pixels (720p is read as it is).
+        let width = wh.count == 2 && wh[0] > 0 ? min(maxWidth, wh[0]) / 2 * 2 : maxWidth
         let height = wh.count == 2 && wh[0] > 0 ? (width * wh[1] / wh[0]) / 2 * 2 : width * 9 / 16
+        // Scale on the GPU (about twice as fast on 4K); plain decoding if this Mac's ffmpeg can't.
+        let gpu = ["-v", "error", "-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld", "-i", path, "-an",
+                   "-vf", "fps=\(fps),scale_vt=w=\(width):h=\(height),hwdownload,format=nv12,format=gray", "-f", "rawvideo", "-"]
+        let cpu = ["-v", "error", "-hwaccel", "videotoolbox", "-i", path, "-an",
+                   "-vf", "fps=\(fps),scale=\(width):\(height)", "-pix_fmt", "gray", "-f", "rawvideo", "-"]
+        let t = try read(ffmpeg, gpu, width: width, height: height, fps: fps, duration: duration, progress: progress)
+        if !t.frames.isEmpty || duration < 1 { return t }
+        return try read(ffmpeg, cpu, width: width, height: height, fps: fps, duration: duration, progress: progress)
+    }
+
+    static func read(_ ffmpeg: String, _ args: [String], width: Int, height: Int, fps: Double, duration: Double,
+                     progress: ((Double) -> Void)?) throws -> Track {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: ffmpeg)
-        p.arguments = ["-v", "error", "-hwaccel", "videotoolbox", "-i", path, "-an",
-                       "-vf", "fps=\(fps),scale=\(width):\(height)", "-pix_fmt", "gray", "-f", "rawvideo", "-"]
+        p.arguments = args
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = FileHandle.nullDevice

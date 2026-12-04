@@ -12,7 +12,7 @@ Needs: macOS 14+, Xcode command-line tools, `ffmpeg`, `whisper-cli` (whisper.cpp
 
 ```bash
 swift build                                   # engine, CLI and app
-swift test                                    # 28 tests
+swift test                                    # 29 tests
 bash scripts/make-app.sh                      # packages ~/Applications/Bang On Editor.app
 .build/debug/boe analyze clip.MP4 --project out/          # cut a clip from the command line
 .build/debug/boe chat out/project.json "make it punchier"  # plain-English edit from the command line
@@ -111,13 +111,16 @@ Stages 1–4 still need to be tried on the owner's own clips. Known gaps:
 - Whisper sometimes invents text on noise (e.g. "What?" ×21); such lines can confuse matching.
 - No script import yet (planned in Stage 3, moved later): the order comes from the clips.
 - Clips are analysed one after another; hours of footage will be slow (Stage 9).
-- Stage 4: speaker detection is right on most of the test (checked against close-ups) but not all: some
-  stretches where the guest talks are on the hosts' camera. Lip reading at 720p is noisy.
-- Reading faces in 4K is slow (~3 min per 16 min of footage at 4 frames/s; more at 10/s) — needs proxies (Stage 9).
-- Both test pairs had identical sound on each camera (exported from an edit), so "whose mic is louder" isn't
-  used yet; real separate camera mics would add a second speaker cue.
-- The sound camera can't be changed yet (it's the clearest one); a separate audio recorder isn't supported yet.
-- No wide/reaction-shot rules yet (only "who's talking").
+- Stage 4 fixes (same day): lips read at full resolution (up to 1280 wide); faces scaled on the GPU and all
+  cameras read in parallel (4K: 16 min of footage in 2.6 min at 10 frames/s, was 3 min at 4 frames/s);
+  camera-mic loudness used as a second speaker cue when the cameras have their own mics; long answers get
+  short reaction cutaways (widest shot first); "Use for sound" picks the sound camera and carries every
+  edit over to its timing.
+- Speaker choice is still not perfect (lip reading is noisy); a 76-minute two-camera 4K shoot still takes
+  ~25 min to read — proxies (Stage 9) are the real fix.
+- The mic cue is untested on real footage: both test pairs had identical sound on each camera.
+- "Use for sound" is tested in the engine, not yet clicked in the app; asking for it isn't supported yet.
+- A separate audio recorder (sound-only file) isn't supported yet — needs a sample file.
 
 ## What's left
 
@@ -154,3 +157,4 @@ signing it off on real footage.
 | Stage 2 | ~19 min | 38% (48→86%) | 5% (7→12%) |
 | Stage 3 | ~18 min | 28% (0→28%) | 3% (14→17%) |
 | Stage 4 | ~18 min | 16% (28→44%) | 2% (17→19%) |
+| Stage 4 fixes | ~15 min of work (plus an SSD disconnect) | see report | |

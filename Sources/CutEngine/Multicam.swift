@@ -196,7 +196,7 @@ public enum Multicam {
     /// line (each angle measured against its own usual level), holding the current angle when it's close
     /// or the line is short, so the cut doesn't flicker.
     public static func autoCut(_ g: MulticamGroup, master: MediaAnalysis, faces: [String: FaceActivity.Track],
-                               assets: [MediaAsset]) -> [AngleCut] {
+                               assets: [MediaAsset], sound: [String: MediaAnalysis] = [:]) -> [AngleCut] {
         let lines = TakeMatcher.lines(assetId: g.audio, master, findings: [])
         guard !lines.isEmpty, g.angles.count > 1 else { return [] }
         let w = master.words
@@ -237,6 +237,41 @@ public enum Multicam {
                 reward[k][i] = present.count < 2 ? 0 : d * log((v / norm[i] + eps) / (mean + eps))
             }
         }
+        // Second cue, when the cameras have their own mics: the camera that hears a line louder than it
+        // usually does (against the sound camera) is nearer whoever is speaking. Skipped when the soundtracks
+        // are copies of each other (exported from an edit).
+        let ownMics = g.angles.filter { $0.assetId != g.audio && $0.score < 0.97 && sound[$0.assetId] != nil }
+        if !ownMics.isEmpty {
+            func meanDb(_ a: MediaAnalysis, _ s: TimeSpan) -> Double? {
+                let i0 = max(0, Int(s.start / a.hop)), i1 = min(a.envelope.count, Int(s.end / a.hop))
+                guard i1 - i0 > 5 else { return nil }
+                return Double(a.envelope[i0..<i1].reduce(0, +)) / Double(i1 - i0)
+            }
+            var rel = [[Double?]](repeating: [Double?](repeating: nil, count: n), count: lines.count)
+            for k in lines.indices {
+                let span = TimeSpan(w[lines[k].from].start, w[lines[k].to].end)
+                guard let m = meanDb(master, span) else { continue }
+                for (i, a) in g.angles.enumerated() {
+                    if a.assetId == g.audio { rel[k][i] = 0; continue }
+                    guard ownMics.contains(where: { $0.assetId == a.assetId }), let s = sound[a.assetId],
+                          let v = meanDb(s, TimeSpan(span.start - a.offset, span.end - a.offset)) else { continue }
+                    rel[k][i] = v - m
+                }
+            }
+            for i in 0..<n {
+                let v = rel.compactMap { $0[i] }.sorted()
+                guard !v.isEmpty else { continue }
+                let med = v[v.count / 2]
+                for k in lines.indices { rel[k][i] = rel[k][i].map { $0 - med } }
+            }
+            for k in lines.indices {
+                let present = rel[k].compactMap { $0 }
+                guard present.count >= 2 else { continue }
+                let mean = present.reduce(0, +) / Double(present.count)
+                let d = w[lines[k].to].end - w[lines[k].from].start
+                for i in 0..<n { if let r = rel[k][i], reward[k][i] > -1e5 { reward[k][i] += d * 0.1 * (r - mean) } }   // 3 dB ≈ a clear lip win
+            }
+        }
         var score = reward[0], back: [[Int]] = []
         for k in 1..<max(1, lines.count) {
             var next = [Double](repeating: 0, count: n), from = [Int](repeating: 0, count: n)
@@ -250,6 +285,28 @@ public enum Multicam {
         var path = [Int](repeating: 0, count: lines.count)
         path[lines.count - 1] = score.indices.max { score[$0] < score[$1] } ?? 0
         if lines.count > 1 { for k in stride(from: lines.count - 1, to: 0, by: -1) { path[k - 1] = back[k - 1][path[k]] } }
+        // Cutaways: one camera for more than ~14 s gets a short look at the others (the widest shot, else the
+        // next camera) on a short line near the middle of each stretch, so a long answer isn't one static shot.
+        let wide = g.angles.indices.max { (g.people[g.angles[$0].assetId] ?? 0) < (g.people[g.angles[$1].assetId] ?? 0) } ?? 0
+        var k0 = 0
+        while k0 < lines.count {
+            var k1 = k0
+            while k1 + 1 < lines.count && path[k1 + 1] == path[k0] { k1 += 1 }
+            let start = w[lines[k0].from].start, end = w[lines[k1].to].end
+            let other = wide != path[k0] ? wide : (path[k0] + 1) % n
+            if end - start > 14, k1 - k0 >= 2 {
+                let chunks = Int((end - start) / 14)
+                for c in 1...chunks {
+                    let target = start + (end - start) * Double(c) / Double(chunks + 1)
+                    let pick = ((k0 + 1)..<k1).filter { k in
+                        let d = w[lines[k].to].end - w[lines[k].from].start
+                        return d >= 1.5 && d <= 4.5 && raw[k][other] != nil
+                    }.min { abs(w[lines[$0].from].start - target) < abs(w[lines[$1].from].start - target) }
+                    if let p = pick { path[p] = other }
+                }
+            }
+            k0 = k1 + 1
+        }
         var cuts: [AngleCut] = [AngleCut(at: 0, angle: g.angles[path[0]].assetId)]
         for k in 1..<max(1, lines.count) where path[k] != path[k - 1] {
             // Switch in the pause before the line.
@@ -315,17 +372,23 @@ extension Multicam {
                                progress: ((String) -> Void)? = nil) {
         for gi in p.multicam.indices {
             let g = p.multicam[gi]
-            var faces: [String: FaceActivity.Track] = [:]
-            for (k, a) in g.angles.enumerated() {
-                guard let m = p.asset(a.assetId) else { continue }
-                progress?("Looking at faces in angle \(k + 1) of \(g.angles.count)")
-                if let t = try? analyzer.faces(m, progress: { f in progress?("Looking at faces in angle \(k + 1) of \(g.angles.count) · \(Int(f * 100))%") }) {
-                    faces[a.assetId] = t
-                    p.multicam[gi].people[a.assetId] = t.people
-                }
+            // All cameras at once (the Mac's video decoder runs several sessions in parallel).
+            let ms = g.angles.compactMap { p.asset($0.assetId) }
+            var got = [FaceActivity.Track?](repeating: nil, count: ms.count)
+            var pct = [Double](repeating: 0, count: ms.count)
+            let lock = NSLock()
+            progress?("Looking at faces in \(ms.count) cameras")
+            DispatchQueue.concurrentPerform(iterations: ms.count) { k in
+                let t = try? analyzer.faces(ms[k], progress: { f in
+                    lock.lock(); pct[k] = f; let avg = pct.reduce(0, +) / Double(pct.count); lock.unlock()
+                    progress?("Looking at faces in \(ms.count) cameras · \(Int(avg * 100))%")
+                })
+                lock.lock(); got[k] = t; lock.unlock()
             }
+            var faces: [String: FaceActivity.Track] = [:]
+            for (k, m) in ms.enumerated() { if let t = got[k] { faces[m.id] = t; p.multicam[gi].people[m.id] = t.people } }
             if let master = an[g.audio] {
-                p.multicam[gi].auto = autoCut(g, master: master, faces: faces, assets: p.media)
+                p.multicam[gi].auto = autoCut(p.multicam[gi], master: master, faces: faces, assets: p.media, sound: an)
             }
         }
     }
