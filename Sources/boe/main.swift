@@ -7,6 +7,7 @@ import Foundation
 
 let args = CommandLine.arguments
 if args.count > 1 && args[1] == "chat" { runChat(args); exit(0) }
+if args.count > 1 && args[1] == "assemble" { runAssemble(args); exit(0) }
 func opt(_ name: String) -> String? {
     guard let i = args.firstIndex(of: name), i + 1 < args.count else { return nil }
     return args[i + 1]

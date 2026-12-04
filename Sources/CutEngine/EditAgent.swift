@@ -21,6 +21,7 @@ public enum EditAgent {
         public var failed = false
         /// Source time of the first thing this change touched, for "play it".
         public var previewAt: Double?
+        public var previewAsset: String?
         /// What the suggestion would do, worked out when it was made (the edit may change after).
         public var suggestedPreview: [String] = []
         public var suggestedDuration: Double?
@@ -40,6 +41,7 @@ public enum EditAgent {
             mode = try c.decodeIfPresent(String.self, forKey: .mode)
             failed = try c.decodeIfPresent(Bool.self, forKey: .failed) ?? false
             previewAt = try c.decodeIfPresent(Double.self, forKey: .previewAt)
+            previewAsset = try c.decodeIfPresent(String.self, forKey: .previewAsset)
             suggestedPreview = try c.decodeIfPresent([String].self, forKey: .suggestedPreview) ?? []
             suggestedDuration = try c.decodeIfPresent(Double.self, forKey: .suggestedDuration)
         }
@@ -47,14 +49,14 @@ public enum EditAgent {
 
     public struct Context {
         public var project: Project
-        public var analysis: MediaAnalysis
+        public var analyses: [String: MediaAnalysis]
         public var playhead: Double          // timeline seconds
-        public var selection: ClosedRange<Int>?
+        public var selection: ClosedRange<Int>?   // story-wide word numbers
         public var selectedClipID: String?
         public var history: [Turn]
-        public init(project: Project, analysis: MediaAnalysis, playhead: Double, selection: ClosedRange<Int>?,
+        public init(project: Project, analyses: [String: MediaAnalysis], playhead: Double, selection: ClosedRange<Int>?,
                     selectedClipID: String?, history: [Turn]) {
-            self.project = project; self.analysis = analysis; self.playhead = playhead
+            self.project = project; self.analyses = analyses; self.playhead = playhead
             self.selection = selection; self.selectedClipID = selectedClipID; self.history = history
         }
     }
@@ -69,8 +71,13 @@ public enum EditAgent {
         public var pacing: String?
         public var index: Int?
         public var note: String?
-        public init(op: String, from: Int? = nil, to: Int? = nil, id: String? = nil, pacing: String? = nil, index: Int? = nil, note: String? = nil) {
+        public var take: Int?          // use_take: 1-based take number
+        public var clip: Int?          // exclude_clip / include_clip: 1-based clip number
+        public var order: [Int]?       // set_order: clip numbers in the new order
+        public init(op: String, from: Int? = nil, to: Int? = nil, id: String? = nil, pacing: String? = nil, index: Int? = nil,
+                    note: String? = nil, take: Int? = nil, clip: Int? = nil, order: [Int]? = nil) {
             self.op = op; self.from = from; self.to = to; self.id = id; self.pacing = pacing; self.index = index; self.note = note
+            self.take = take; self.clip = clip; self.order = order
         }
     }
 
@@ -94,6 +101,7 @@ public enum EditAgent {
         public var seekWord: Int?             // move the playhead here
         public var undo = false               // the editor asked to undo the last change
         public var previewAt: Double?         // source time of the first change
+        public var previewAsset: String?      // …in this clip
     }
 
     // MARK: Ask
@@ -136,44 +144,64 @@ public enum EditAgent {
     }
 
     public static func buildPrompt(_ request: String, _ c: Context) -> String {
-        let p = c.project, a = c.analysis, w = a.words
+        let p = c.project, an = c.analyses
+        let sw = StoryWords(p, an)
         let fps = p.media.first?.fps ?? 0
-        // Transcript: index:word, cut words marked with ✂, a new line at each long pause.
+        let clipNo = Dictionary(uniqueKeysWithValues: p.media.enumerated().map { ($1.id, $0 + 1) })
+        // Transcript per clip: index:word (numbers run across all clips), cut words marked with ✂,
+        // a new line at each long pause.
         var lines: [String] = []
-        var line = ""
-        for (i, word) in w.enumerated() {
-            if i > 0 && word.start - w[i - 1].end >= 0.6 && !line.isEmpty {
-                lines.append(line); line = ""
+        for m in p.media {
+            guard let a = an[m.id], let base = sw.start[m.id] else {
+                lines.append("— CLIP \(clipNo[m.id]!): \(m.fileName) (not analysed yet)"); continue
             }
-            if line.isEmpty { line = String(format: "(%@) ", formatTime(word.start)) }
-            let kept = ProjectEditor.isKept(word, in: p.clips)
-            line += "\(i):\(kept ? "" : "✂")\(word.text) "
-            if line.count > 200 { lines.append(line); line = "" }
+            let off = p.excluded.contains(m.id) ? " — LEFT OUT of the edit" : ""
+            lines.append("— CLIP \(clipNo[m.id]!): \(m.fileName), \(String(format: "%.0fs", m.duration))\(m.startTimecode.map { ", TC " + $0 } ?? "")\(off)")
+            var line = ""
+            let w = a.words
+            for (i, word) in w.enumerated() {
+                if i > 0 && word.start - w[i - 1].end >= 0.6 && !line.isEmpty { lines.append(line); line = "" }
+                if line.isEmpty { line = String(format: "(%@) ", formatTime(word.start)) }
+                let kept = ProjectEditor.isKept(word, asset: m.id, in: p.clips)
+                line += "\(base + i):\(kept ? "" : "✂")\(word.text) "
+                if line.count > 200 { lines.append(line); line = "" }
+            }
+            if !line.isEmpty { lines.append(line) }
         }
-        if !line.isEmpty { lines.append(line) }
+        if p.media.count > 1 {
+            let order = p.storyOrder.compactMap { clipNo[$0.id] }.map(String.init).joined(separator: ", ")
+            lines.append("STORY ORDER of the clips: \(order)")
+        }
 
         let cuts = namedCuts(p).map { item -> String in
-            let range = ProjectEditor.words(in: item.r.span, a).map { "words \($0.lowerBound)–\($0.upperBound)" } ?? "no words"
+            let range = an[item.r.assetId].flatMap { ProjectEditor.words(in: item.r.span, $0) }
+                .flatMap { r in sw.global(item.r.assetId, r.lowerBound).map { g in "words \(g)–\(g + r.count - 1)" } } ?? "no words"
             return "\(item.id): \(item.r.reason.label), \(range), \(String(format: "%.1fs", item.r.span.duration))\(item.r.note.isEmpty ? "" : " — \(item.r.note)")"
         }
+        let takes = p.takeGroups.enumerated().map { gi, g -> String in
+            let opts = g.takes.enumerated().map { ti, t -> String in
+                let s = sw.global(t.assetId, t.from) ?? -1, e = sw.global(t.assetId, t.to) ?? -1
+                return "take \(ti + 1) = clip \(clipNo[t.assetId] ?? 0) words \(s)–\(e)\(ti == g.chosen ? " (IN USE)" : "")"
+            }.joined(separator: "; ")
+            return "t\(gi + 1): “\(g.text.prefix(60))” — \(opts)"
+        }
 
-        var starts: [Double] = []
-        var t = 0.0
-        for cl in p.clips { starts.append(t); t += cl.duration }
         var here = "Playhead: \(formatTime(c.playhead, fps: fps)) on the edit"
-        if let loc = p.locate(c.playhead) {
-            let src = loc.source
-            if let wi = w.indices.min(by: { abs((w[$0].start + w[$0].end) / 2 - src) < abs((w[$1].start + w[$1].end) / 2 - src) }) {
-                here += ", on word \(wi) “\(w[wi].text)”"
+        if let loc = p.locate(c.playhead), let a = an[p.clips[loc.index].assetId] {
+            let id = p.clips[loc.index].assetId, w = a.words, src = loc.source
+            if let wi = w.indices.min(by: { abs((w[$0].start + w[$0].end) / 2 - src) < abs((w[$1].start + w[$1].end) / 2 - src) }),
+               let g = sw.global(id, wi) {
+                here += ", on word \(g) “\(w[wi].text)” (clip \(clipNo[id] ?? 0))"
             }
         }
         var sel = "Nothing is selected."
-        if let s = c.selection, s.upperBound < w.count {
-            sel = "Selected words \(s.lowerBound)–\(s.upperBound): “\(w[s].map(\.text).joined(separator: " "))”"
+        if let s = c.selection, s.upperBound < sw.entries.count {
+            sel = "Selected words \(s.lowerBound)–\(s.upperBound): “\(sw.entries[s].map(\.word.text).joined(separator: " "))”"
         } else if let id = c.selectedClipID, let ci = p.clips.firstIndex(where: { $0.id == id }) {
             let cl = p.clips[ci]
-            let r = ProjectEditor.words(in: TimeSpan(cl.srcIn, cl.srcOut), a)
-            sel = "Selected clip \(ci + 1)" + (r.map { " (words \($0.lowerBound)–\($0.upperBound))" } ?? "")
+            let r = an[cl.assetId].flatMap { ProjectEditor.words(in: TimeSpan(cl.srcIn, cl.srcOut), $0) }
+            let g = r.flatMap { sw.global(cl.assetId, $0.lowerBound).map { ($0, $0 + r!.count - 1) } }
+            sel = "Selected timeline piece \(ci + 1)" + (g.map { " (words \($0.0)–\($0.1))" } ?? "")
         }
 
         let history = c.history.suffix(10).map { t -> String in
@@ -183,20 +211,23 @@ public enum EditAgent {
             return s
         }
 
-        let original = p.media.first?.duration ?? 0
+        let original = p.storyOrder.reduce(0) { $0 + $1.duration }
         return """
         You are the assistant editor inside Bang On Editor, a video editing app. The editor (a person) is talking \
         to you in their own words, maybe typed fast, with typos, slang or speech-to-text mistakes. Work out what they \
-        mean and do it. You edit by choosing which words of the take stay in the cut.
+        mean and do it. You edit by choosing which words of the footage stay in the cut, which take of a line is \
+        used, and which clips are in the edit and in what order.
 
-        THE TAKE (transcribed by Whisper, which mishears some words). Each word is index:word. A word marked ✂ is \
-        currently cut out of the edit. (m:ss) is where the line starts in the raw footage.
+        THE FOOTAGE (transcribed by Whisper, which mishears some words). Each word is index:word; numbers run on \
+        across clips. A word marked ✂ is currently cut out of the edit. (m:ss) is where the line starts in that clip.
         \(lines.joined(separator: "\n"))
 
         CURRENT EDIT: \(String(format: "%.1fs", p.duration)) of \(String(format: "%.1fs", original)) raw, \(p.clips.count) clips, pacing "\(p.pacing.rawValue)" \
         (natural keeps pauses up to 0.7s, tight 0.42s, punchy 0.28s).
         Cuts with a reason (pauses are not listed):
         \(cuts.isEmpty ? "none" : cuts.joined(separator: "\n"))
+        Lines said in more than one take:
+        \(takes.isEmpty ? "none" : takes.joined(separator: "\n"))
         \(here). \(sel)
 
         CONVERSATION SO FAR:
@@ -212,6 +243,9 @@ public enum EditAgent {
         - {"op":"split","index":N}: split the clip just before word N.
         - {"op":"seek","index":N}: move the playhead to word N (for "go to", "show me", "where do I say").
         - {"op":"undo"}: undo the last change (for "undo that", "go back", "put it how it was").
+        - {"op":"use_take","id":"t2","take":3}: use take 3 of line t2 instead ("use the other take", "the first one was better").
+        - {"op":"exclude_clip","clip":N} / {"op":"include_clip","clip":N}: leave a whole clip out of the edit / put it back.
+        - {"op":"set_order","order":[3,1,2]}: put the clips in this story order (all clip numbers in the edit).
 
         HOW TO DECIDE:
         - "this", "this bit", "here", "that line" mean the selection if there is one, otherwise the sentence at the playhead.
@@ -232,7 +266,8 @@ public enum EditAgent {
         really different and a wrong guess would cost them. Otherwise act, and state any assumption in the reply.
         - You can't yet do graphics, music, captions, colour, multicam or B-roll. If asked, say so plainly in one \
         sentence (mode "answer") and offer what you can do instead.
-        - Use only word indices that exist above. Never invent text.
+        - A remove_words or restore_words range may run across clips; it applies to each clip's part.
+        - Use only word indices, cut ids, take ids and clip numbers that exist above. Never invent text.
 
         REPLY with ONLY this JSON:
         {"mode":"apply|suggest|answer|ask","reply":"1–3 plain sentences to the editor, no jargon, no word numbers",\
@@ -247,6 +282,9 @@ public enum EditAgent {
             case "restore_cut": return "restore_cut \(o.id ?? "?")"
             case "set_pacing": return "set_pacing \(o.pacing ?? "?")"
             case "split", "seek": return "\(o.op) \(o.index ?? -1)"
+            case "use_take": return "use_take \(o.id ?? "?") take \(o.take ?? -1)"
+            case "exclude_clip", "include_clip": return "\(o.op) \(o.clip ?? -1)"
+            case "set_order": return "set_order \(o.order ?? [])"
             default: return o.op
             }
         }.joined(separator: ", ")
@@ -271,66 +309,104 @@ public enum EditAgent {
 
     // MARK: Apply
 
-    /// Checks every operation against the take and applies the valid ones in order, as one change.
-    public static func apply(_ ops: [Operation], to project: Project, analysis a: MediaAnalysis) -> Outcome {
+    /// Checks every operation against the footage and applies the valid ones in order, as one change.
+    public static func apply(_ ops: [Operation], to project: Project, analyses an: [String: MediaAnalysis]) -> Outcome {
         var p = project
         var applied: [String] = [], rejected: [String] = []
         var seek: Int?
         var undo = false
-        let w = a.words
+        let sw = StoryWords(project, an)
+        let n = sw.entries.count
         let cuts = namedCuts(project)
+        let clipNo = Dictionary(uniqueKeysWithValues: project.media.enumerated().map { ($1.id, $0 + 1) })
         func quote(_ r: ClosedRange<Int>) -> String {
-            let words = w[r].map(\.text)
+            let words = sw.entries[r].map(\.word.text)
             let text = words.count > 9 ? words.prefix(4).joined(separator: " ") + " … " + words.suffix(3).joined(separator: " ")
                                        : words.joined(separator: " ")
             return "“\(text)”"
         }
         func range(_ o: Operation) -> ClosedRange<Int>? {
-            guard let f = o.from, let t = o.to ?? o.from, f >= 0, t < w.count, f <= t else { return nil }
+            guard let f = o.from, let t = o.to ?? o.from, f >= 0, t < n, f <= t else { return nil }
             return f...t
         }
+        var firstAt: (String, Double)?
+        func mark(_ asset: String, _ t: Double) { if firstAt == nil { firstAt = (asset, t) } }
         for o in ops {
             let before = p.duration
             switch o.op {
             case "remove_words":
-                guard let r = range(o) else { rejected.append("remove_words \(o.from ?? -1)–\(o.to ?? -1): not in the take"); continue }
-                ProjectEditor.removeWords(&p, a, r, note: o.note.map { "\($0): \(quote(r))" })
+                guard let r = range(o) else { rejected.append("remove_words \(o.from ?? -1)–\(o.to ?? -1): not in the footage"); continue }
+                for part in sw.split(r) {
+                    ProjectEditor.removeWords(&p, an, asset: part.assetId, part.range, note: o.note.map { "\($0): \(quote(r))" })
+                    mark(part.assetId, an[part.assetId]!.words[part.range.lowerBound].start)
+                }
                 applied.append(String(format: "Cut %@ (words %d–%d, %.1fs)", quote(r), r.lowerBound, r.upperBound, before - p.duration))
             case "restore_words":
-                guard let r = range(o) else { rejected.append("restore_words \(o.from ?? -1)–\(o.to ?? -1): not in the take"); continue }
-                ProjectEditor.restoreWords(&p, a, r)
-                applied.append(String(format: "Brought back %@ (words %d–%d, +%.1fs)", quote(r), r.lowerBound, r.upperBound, p.duration - before))
+                guard let r = range(o) else { rejected.append("restore_words \(o.from ?? -1)–\(o.to ?? -1): not in the footage"); continue }
+                for part in sw.split(r) {
+                    ProjectEditor.restoreWords(&p, an, asset: part.assetId, part.range)
+                    mark(part.assetId, an[part.assetId]!.words[part.range.lowerBound].start)
+                }
+                applied.append(String(format: "Brought back %@ (words %d–%d, %+.1fs)", quote(r), r.lowerBound, r.upperBound, p.duration - before))
             case "restore_cut":
                 guard let id = o.id, let c = cuts.first(where: { $0.id == id }) else { rejected.append("restore_cut \(o.id ?? "?"): no such cut"); continue }
-                ProjectEditor.restoreSource(&p, a, c.r.span)
-                let r = ProjectEditor.words(in: c.r.span, a)
+                ProjectEditor.restoreSource(&p, an, asset: c.r.assetId, c.r.span)
+                mark(c.r.assetId, c.r.span.start)
+                let r = an[c.r.assetId].flatMap { ProjectEditor.words(in: c.r.span, $0) }
+                let g = r.flatMap { rr in sw.global(c.r.assetId, rr.lowerBound).map { $0...($0 + rr.count - 1) } }
                 let what = c.r.reason == .manual ? "your earlier cut" : "the " + c.r.reason.label.lowercased()
-                applied.append(String(format: "Brought back %@ %@(+%.1fs)", what,
-                                      r.map { quote($0) + " (words \($0.lowerBound)–\($0.upperBound)) " } ?? "", p.duration - before))
+                applied.append(String(format: "Brought back %@ %@(%+.1fs)", what,
+                                      g.map { quote($0) + " (words \($0.lowerBound)–\($0.upperBound)) " } ?? "", p.duration - before))
             case "set_pacing":
                 guard let pc = Pacing(rawValue: o.pacing ?? "") else { rejected.append("set_pacing \(o.pacing ?? "?"): unknown"); continue }
                 guard pc != p.pacing else { continue }
-                ProjectEditor.setPacing(&p, a, pc)
+                ProjectEditor.setPacing(&p, an, pc)
                 applied.append(String(format: "Pacing set to %@ (%+.1fs)", pc.label, p.duration - before))
             case "split":
-                guard let i = o.index, i > 0, i < w.count else { rejected.append("split \(o.index ?? -1): not in the take"); continue }
-                let s = (w[i - 1].end + w[i].start) / 2
-                guard ProjectEditor.isKept(w[i], in: p.clips) else { rejected.append("split \(i): that word is cut"); continue }
-                ProjectEditor.split(&p, a, atSource: s)
-                applied.append("Split before “\(w[i].text)” (word \(i))")
+                guard let i = o.index, i > 0, i < n, sw.entries[i - 1].assetId == sw.entries[i].assetId else {
+                    rejected.append("split \(o.index ?? -1): not inside a clip"); continue
+                }
+                let e = sw.entries[i], w = an[e.assetId]!.words
+                let s = (w[e.local - 1].end + w[e.local].start) / 2
+                guard ProjectEditor.isKept(e.word, asset: e.assetId, in: p.clips) else { rejected.append("split \(i): that word is cut"); continue }
+                ProjectEditor.split(&p, an, asset: e.assetId, atSource: s)
+                applied.append("Split before “\(e.word.text)” (word \(i))")
             case "seek":
-                guard let i = o.index, i >= 0, i < w.count else { rejected.append("seek \(o.index ?? -1): not in the take"); continue }
+                guard let i = o.index, i >= 0, i < n else { rejected.append("seek \(o.index ?? -1): not in the footage"); continue }
                 seek = i
+            case "use_take":
+                guard let id = o.id, let gi = Int(id.dropFirst()).map({ $0 - 1 }), gi >= 0, gi < p.takeGroups.count,
+                      let t = o.take, t >= 1, t <= p.takeGroups[gi].takes.count else {
+                    rejected.append("use_take \(o.id ?? "?") \(o.take ?? -1): no such take"); continue
+                }
+                let g = p.takeGroups[gi]
+                guard g.chosen != t - 1 else { continue }
+                ProjectEditor.useTake(&p, an, group: g.id, take: t - 1)
+                let ref = g.takes[t - 1]
+                mark(ref.assetId, an[ref.assetId]?.words[ref.from].start ?? 0)
+                applied.append(String(format: "Using take %d of “%@” (clip %d, %+.1fs)", t, String(g.text.prefix(40)), clipNo[ref.assetId] ?? 0, p.duration - before))
+            case "exclude_clip", "include_clip":
+                guard let k = o.clip, k >= 1, k <= p.media.count else { rejected.append("\(o.op) \(o.clip ?? -1): no such clip"); continue }
+                let m = p.media[k - 1], out = o.op == "exclude_clip"
+                guard p.excluded.contains(m.id) != out else { continue }
+                ProjectEditor.setExcluded(&p, an, asset: m.id, out)
+                applied.append(String(format: "%@ clip %d, %@ (%+.1fs)", out ? "Left out" : "Put back", k, m.fileName, p.duration - before))
+            case "set_order":
+                let ks = o.order ?? []
+                guard !ks.isEmpty, Set(ks).count == ks.count, ks.allSatisfy({ $0 >= 1 && $0 <= p.media.count }) else {
+                    rejected.append("set_order \(ks): not a valid order"); continue
+                }
+                let ids = ks.map { p.media[$0 - 1].id }
+                ProjectEditor.setOrder(&p, an, ids + p.media.map(\.id).filter { !ids.contains($0) })
+                applied.append("Clips now in the order \(ks.map(String.init).joined(separator: ", "))")
             case "undo":
                 undo = true
             default:
                 rejected.append("\(o.op): not something I can do")
             }
         }
-        var first: Double?
-        if let o = ops.first(where: { ["remove_words", "restore_words"].contains($0.op) }), let r = range(o) { first = w[r.lowerBound].start }
-        else if let o = ops.first(where: { $0.op == "restore_cut" }), let c = cuts.first(where: { $0.id == o.id }) { first = c.r.span.start }
-        return Outcome(project: p, applied: applied, rejected: rejected, seekWord: seek, undo: undo, previewAt: first)
+        return Outcome(project: p, applied: applied, rejected: rejected, seekWord: seek, undo: undo,
+                       previewAt: firstAt?.1, previewAsset: firstAt?.0)
     }
 
     /// True if a change would take out more than half of what's left: too big to apply without a look first.

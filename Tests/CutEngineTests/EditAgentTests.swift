@@ -18,7 +18,7 @@ final class EditAgentTests: XCTestCase {
         let a = MediaAnalysis(assetId: "a", envelope: env, hop: hop, noiseFloorDb: -74, speechLevelDb: -25,
                               thresholdDb: -55, speech: phrases.map { TimeSpan($0.0, $0.1) }, words: words)
         var p = Project(name: "t", media: [asset], clips: [], removed: [], pacing: .tight)
-        ProjectEditor.replan(&p, a)
+        ProjectEditor.replan(&p, [a.assetId: a])
         return (p, a)
     }
 
@@ -34,7 +34,7 @@ final class EditAgentTests: XCTestCase {
     func testRejectsWordsThatDontExist() {
         let (p, a) = fixture()
         let out = EditAgent.apply([.init(op: "remove_words", from: 3, to: 99), .init(op: "restore_cut", id: "c42"),
-                                   .init(op: "fly_to_moon")], to: p, analysis: a)
+                                   .init(op: "fly_to_moon")], to: p, analyses: [a.assetId: a])
         XCTAssertTrue(out.applied.isEmpty)
         XCTAssertEqual(out.rejected.count, 3)
         XCTAssertEqual(out.project.duration, p.duration, accuracy: 1e-9, "nothing may change")
@@ -43,18 +43,18 @@ final class EditAgentTests: XCTestCase {
     func testSeveralChangesAreOneResult() {
         let (p, a) = fixture()
         let out = EditAgent.apply([.init(op: "remove_words", from: 1, to: 1), .init(op: "remove_words", from: 3, to: 3),
-                                   .init(op: "set_pacing", pacing: "punchy")], to: p, analysis: a)
+                                   .init(op: "set_pacing", pacing: "punchy")], to: p, analyses: [a.assetId: a])
         XCTAssertEqual(out.applied.count, 3)
-        XCTAssertFalse(ProjectEditor.isKept(a.words[1], in: out.project.clips))
-        XCTAssertFalse(ProjectEditor.isKept(a.words[3], in: out.project.clips))
-        XCTAssertTrue(ProjectEditor.isKept(a.words[2], in: out.project.clips))
+        XCTAssertFalse(ProjectEditor.isKept(a.words[1], asset: "a", in: out.project.clips))
+        XCTAssertFalse(ProjectEditor.isKept(a.words[3], asset: "a", in: out.project.clips))
+        XCTAssertTrue(ProjectEditor.isKept(a.words[2], asset: "a", in: out.project.clips))
         XCTAssertEqual(out.project.pacing, .punchy)
     }
 
     func testCutsLandInThePausesNotOnSound() {
         let (p, a) = fixture()
         for r in [1...1, 1...3, 0...0, 4...4, 2...3] {
-            let out = EditAgent.apply([.init(op: "remove_words", from: r.lowerBound, to: r.upperBound)], to: p, analysis: a)
+            let out = EditAgent.apply([.init(op: "remove_words", from: r.lowerBound, to: r.upperBound)], to: p, analyses: [a.assetId: a])
             let check = EditCheck.check(clips: out.project.clips, analysis: a, duration: asset.duration)
             XCTAssertEqual(check.loudCutPoints.count, 0, "cut on sound removing \(r)")
             // Every phrase outside the range is still whole.
@@ -67,17 +67,17 @@ final class EditAgentTests: XCTestCase {
 
     func testBringItBackRestoresExactly() {
         let (p, a) = fixture()
-        let cut = EditAgent.apply([.init(op: "remove_words", from: 2, to: 2)], to: p, analysis: a).project
-        let back = EditAgent.apply([.init(op: "restore_words", from: 2, to: 2)], to: cut, analysis: a).project
+        let cut = EditAgent.apply([.init(op: "remove_words", from: 2, to: 2)], to: p, analyses: [a.assetId: a]).project
+        let back = EditAgent.apply([.init(op: "restore_words", from: 2, to: 2)], to: cut, analyses: [a.assetId: a]).project
         XCTAssertEqual(back.duration, p.duration, accuracy: 0.05)
-        XCTAssertTrue(ProjectEditor.isKept(a.words[2], in: back.clips))
+        XCTAssertTrue(ProjectEditor.isKept(a.words[2], asset: "a", in: back.clips))
     }
 
     func testDrasticChangeIsHeld() {
         let (p, a) = fixture()
-        let out = EditAgent.apply([.init(op: "remove_words", from: 0, to: 3)], to: p, analysis: a)
+        let out = EditAgent.apply([.init(op: "remove_words", from: 0, to: 3)], to: p, analyses: [a.assetId: a])
         XCTAssertTrue(EditAgent.isDrastic(before: p, after: out.project))
-        let small = EditAgent.apply([.init(op: "remove_words", from: 2, to: 2)], to: p, analysis: a)
+        let small = EditAgent.apply([.init(op: "remove_words", from: 2, to: 2)], to: p, analyses: [a.assetId: a])
         XCTAssertFalse(EditAgent.isDrastic(before: p, after: small.project))
     }
 }

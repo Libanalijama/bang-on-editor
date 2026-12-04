@@ -1,49 +1,117 @@
 import Foundation
 
 /// Every edit as a pure change to a project. The app and the CLI both use these, and the app
-/// wraps each call (or a whole group of them) in one undo step.
+/// wraps each call (or a whole group of them) in one undo step. A project can hold many clips;
+/// each edit names the clip it is in.
 public enum ProjectEditor {
-    /// Re-plans the cut from the analysis plus every decision the editor has made.
-    public static func replan(_ p: inout Project, _ a: MediaAnalysis) {
-        guard let asset = p.media.first else { return }
-        let plan = CutPlanner.plan(asset: asset, analysis: a, findings: p.findings[asset.id] ?? [], pacing: p.pacing,
-                                   manual: p.manualRemovals, forceKeep: p.restoredSpans, splitPoints: p.splitPoints)
-        p.clips = plan.clips
-        p.removed = plan.removed
+    public typealias Analyses = [String: MediaAnalysis]
+
+    /// Re-plans the whole edit: each clip's own cut, then the clips' lines in story order using the
+    /// chosen take of every line said more than once.
+    public static func replan(_ p: inout Project, _ an: Analyses) {
+        let alt = TakeMatcher.alternateFindings(p)
+        var planned: [String: [Clip]] = [:]
+        var removed: [RemovedRange] = []
+        for asset in p.storyOrder {
+            guard let a = an[asset.id] else { continue }
+            let plan = CutPlanner.plan(asset: asset, analysis: a,
+                                       findings: (p.findings[asset.id] ?? []) + (alt[asset.id] ?? []),
+                                       pacing: p.pacing,
+                                       manual: p.manualRemovals.filter { $0.assetId == asset.id },
+                                       forceKeep: p.restored[asset.id] ?? [],
+                                       splitPoints: p.splits[asset.id] ?? [])
+            planned[asset.id] = plan.clips
+            removed += plan.removed
+        }
+        if p.storyOrder.filter({ an[$0.id] != nil }).count <= 1 && p.takeGroups.isEmpty {
+            // One clip: its own cut is the edit.
+            p.clips = p.storyOrder.flatMap { planned[$0.id] ?? [] }
+        } else {
+            let slots = TakeMatcher.match(p, an, previous: p.takeGroups).slots
+            p.clips = TakeMatcher.assemble(p, an, planned: planned, slots: slots)
+        }
+        p.removed = removed
     }
 
-    public static func setPacing(_ p: inout Project, _ a: MediaAnalysis, _ pacing: Pacing) {
+    /// Finds lines said in several clips and picks a take for each. Keeps the editor's own picks.
+    public static func matchTakes(_ p: inout Project, _ an: Analyses) {
+        p.takeGroups = TakeMatcher.match(p, an, previous: p.takeGroups).groups
+        replan(&p, an)
+    }
+
+    /// Uses another take of a line (the editor's pick, kept from now on).
+    public static func useTake(_ p: inout Project, _ an: Analyses, group: String, take: Int) {
+        guard let i = p.takeGroups.firstIndex(where: { $0.id == group }), take >= 0, take < p.takeGroups[i].takes.count else { return }
+        p.takeGroups[i].chosen = take
+        p.takeGroups[i].pinned = true
+        p.takeGroups[i].reason = "Your pick"
+        let t = p.takeGroups[i].takes[take]
+        if let w = an[t.assetId]?.words { p.takeGroups[i].text = w[t.from...t.to].map(\.text).joined(separator: " ") }
+        replan(&p, an)
+    }
+
+    public static func setPacing(_ p: inout Project, _ an: Analyses, _ pacing: Pacing) {
         p.pacing = pacing
-        replan(&p, a)
+        replan(&p, an)
     }
 
-    /// Takes a source range out of the edit.
-    public static func removeSource(_ p: inout Project, _ a: MediaAnalysis, _ span: TimeSpan, note: String) {
-        guard let asset = p.media.first, span.duration > 0 else { return }
-        p.restoredSpans = CutPlanner.subtract(p.restoredSpans, span)
-        p.manualRemovals.append(RemovedRange(id: UUID().uuidString, assetId: asset.id, span: span, reason: .manual, note: note))
-        replan(&p, a)
-    }
-
-    /// Brings a source range back into the edit. An earlier cut that lies (mostly) inside the range is
-    /// simply undone; only what the automatic cut removed is forced back in, so pauses keep the pacing.
-    public static func restoreSource(_ p: inout Project, _ a: MediaAnalysis, _ span: TimeSpan) {
+    /// Takes a source range of one clip out of the edit.
+    public static func removeSource(_ p: inout Project, _ an: Analyses, asset: String, _ span: TimeSpan, note: String) {
         guard span.duration > 0 else { return }
+        p.restored[asset] = CutPlanner.subtract(p.restored[asset] ?? [], span)
+        p.manualRemovals.append(RemovedRange(id: UUID().uuidString, assetId: asset, span: span, reason: .manual, note: note))
+        replan(&p, an)
+    }
+
+    /// Brings a source range of one clip back. An earlier cut that lies (mostly) inside the range is simply
+    /// undone; if the range is a take not in use, that take is used instead; only what the automatic cut
+    /// removed is forced back in, so pauses keep the pacing.
+    public static func restoreSource(_ p: inout Project, _ an: Analyses, asset: String, _ span: TimeSpan) {
+        guard span.duration > 0, let a = an[asset] else { return }
         p.manualRemovals = p.manualRemovals.flatMap { r -> [RemovedRange] in
+            guard r.assetId == asset else { return [r] }
             let overlap = max(0, min(r.span.end, span.end) - max(r.span.start, span.start))
             if overlap >= 0.8 * r.span.duration { return [] }
             return CutPlanner.subtract([r.span], span).map { s in var c = r; c.span = s; c.id = UUID().uuidString; return c }
         }
-        replan(&p, a)
+        if let ws = words(in: span, a) {
+            for gi in p.takeGroups.indices {
+                if let ti = p.takeGroups[gi].takes.firstIndex(where: { $0.assetId == asset && $0.from <= ws.upperBound && ws.lowerBound <= $0.to }),
+                   ti != p.takeGroups[gi].chosen {
+                    p.takeGroups[gi].chosen = ti; p.takeGroups[gi].pinned = true; p.takeGroups[gi].reason = "Your pick"
+                }
+            }
+        }
+        replan(&p, an)
         let clips = p.clips
-        if let ws = words(in: span, a), ws.allSatisfy({ isKept(a.words[$0], in: clips) }) { return }
-        p.restoredSpans.append(span)
-        replan(&p, a)
+        if let ws = words(in: span, a), ws.allSatisfy({ isKept(a.words[$0], asset: asset, in: clips) }) { return }
+        p.restored[asset, default: []].append(span)
+        replan(&p, an)
     }
 
-    public static func split(_ p: inout Project, _ a: MediaAnalysis, atSource s: Double) {
-        p.splitPoints.append(s)
-        replan(&p, a)
+    public static func split(_ p: inout Project, _ an: Analyses, asset: String, atSource s: Double) {
+        p.splits[asset, default: []].append(s)
+        replan(&p, an)
+    }
+
+    /// Leaves a whole clip out of the edit, or puts it back.
+    public static func setExcluded(_ p: inout Project, _ an: Analyses, asset: String, _ excluded: Bool) {
+        if excluded { p.excluded.insert(asset) } else { p.excluded.remove(asset) }
+        matchTakes(&p, an)
+    }
+
+    /// Sets the story order of the clips.
+    public static func setOrder(_ p: inout Project, _ an: Analyses, _ ids: [String]) {
+        p.order = ids
+        matchTakes(&p, an)
+    }
+
+    /// Story order from the camera: timecode where both clips have it, otherwise file name.
+    public static func defaultOrder(_ media: [MediaAsset]) -> [String] {
+        media.sorted { x, y in
+            if let a = x.startTimecodeFrames, let b = y.startTimecodeFrames, a != b { return a < b }
+            return x.fileName.localizedStandardCompare(y.fileName) == .orderedAscending
+        }.map(\.id)
     }
 
     /// The source range to cut for a run of words. Whisper's word edges lag into the next word after a
@@ -63,14 +131,12 @@ public enum ProjectEditor {
     static func edge(_ a: MediaAnalysis, after k: Int, keepSide: Side, pacing: Pacing) -> Double {
         let w = a.words
         let b = (w[k].end + w[k + 1].start) / 2
-        // Pauses between measured sound.
         var gaps: [TimeSpan] = []
         for n in 1..<max(1, a.speech.count) where a.speech[n].start > a.speech[n - 1].end {
             gaps.append(TimeSpan(a.speech[n - 1].end, a.speech[n].start))
         }
         func dist(_ g: TimeSpan) -> Double { b < g.start ? g.start - b : b > g.end ? b - g.end : 0 }
         if let g = gaps.min(by: { dist($0) < dist($1) }), dist(g) <= 0.45 {
-            // Keep a little room tone on the side that stays, never more than half the pause.
             return keepSide == .before ? min(g.start + pacing.tail, (g.start + g.end) / 2)
                                        : max(g.end - pacing.lead, (g.start + g.end) / 2)
         }
@@ -84,7 +150,6 @@ public enum ProjectEditor {
         let lo = max(0, Int(from / a.hop)), hi = min(a.envelope.count - 1, Int(to / a.hop))
         guard lo <= hi else { return (from + to) / 2 }
         let minV = a.envelope[lo...hi].min()!
-        // Every frame within 1 dB of the minimum counts as quiet; take the middle of the longest such run.
         var bestLen = 0, bestMid = lo, runStart = -1
         for k in lo...(hi + 1) {
             let quiet = k <= hi && a.envelope[k] <= minV + 1
@@ -106,20 +171,20 @@ public enum ProjectEditor {
         return TimeSpan(start, max(start, end))
     }
 
-    public static func removeWords(_ p: inout Project, _ a: MediaAnalysis, _ r: ClosedRange<Int>, note: String? = nil) {
-        guard let asset = p.media.first, r.lowerBound >= 0, r.upperBound < a.words.count else { return }
+    public static func removeWords(_ p: inout Project, _ an: Analyses, asset: String, _ r: ClosedRange<Int>, note: String? = nil) {
+        guard let m = p.asset(asset), let a = an[asset], r.lowerBound >= 0, r.upperBound < a.words.count else { return }
         let text = a.words[r].map(\.text).joined(separator: " ")
-        removeSource(&p, a, removalSpan(a, r, assetDuration: asset.duration, pacing: p.pacing), note: note ?? "“\(text)”")
+        removeSource(&p, an, asset: asset, removalSpan(a, r, assetDuration: m.duration, pacing: p.pacing), note: note ?? "“\(text)”")
     }
 
-    public static func restoreWords(_ p: inout Project, _ a: MediaAnalysis, _ r: ClosedRange<Int>) {
-        guard let asset = p.media.first, r.lowerBound >= 0, r.upperBound < a.words.count else { return }
-        restoreSource(&p, a, restoreSpan(a, r, assetDuration: asset.duration, pacing: p.pacing))
+    public static func restoreWords(_ p: inout Project, _ an: Analyses, asset: String, _ r: ClosedRange<Int>) {
+        guard let m = p.asset(asset), let a = an[asset], r.lowerBound >= 0, r.upperBound < a.words.count else { return }
+        restoreSource(&p, an, asset: asset, restoreSpan(a, r, assetDuration: m.duration, pacing: p.pacing))
     }
 
-    public static func isKept(_ w: Word, in clips: [Clip]) -> Bool {
+    public static func isKept(_ w: Word, asset: String, in clips: [Clip]) -> Bool {
         let mid = (w.start + w.end) / 2
-        return clips.contains { mid >= $0.srcIn && mid < $0.srcOut }
+        return clips.contains { $0.assetId == asset && mid >= $0.srcIn && mid < $0.srcOut }
     }
 
     /// Word indices whose middle falls inside a source span.
@@ -127,5 +192,40 @@ public enum ProjectEditor {
         let idx = a.words.indices.filter { span.contains((a.words[$0].start + a.words[$0].end) / 2) }
         guard let f = idx.first, let l = idx.last else { return nil }
         return f...l
+    }
+}
+
+/// All the words of a project, numbered across clips in story order — how the AI and the transcript
+/// refer to words when there is more than one clip.
+public struct StoryWords {
+    public struct Entry { public var assetId: String; public var local: Int; public var word: Word }
+    public let entries: [Entry]
+    public let start: [String: Int]
+
+    public init(_ p: Project, _ an: [String: MediaAnalysis]) {
+        var e: [Entry] = [], s: [String: Int] = [:]
+        for m in p.storyOrder {
+            guard let a = an[m.id] else { continue }
+            s[m.id] = e.count
+            e += a.words.enumerated().map { Entry(assetId: m.id, local: $0.offset, word: $0.element) }
+        }
+        entries = e; start = s
+    }
+
+    public func global(_ assetId: String, _ local: Int) -> Int? { start[assetId].map { $0 + local } }
+
+    /// A global range, split into each clip's own word range.
+    public func split(_ r: ClosedRange<Int>) -> [(assetId: String, range: ClosedRange<Int>)] {
+        guard r.lowerBound >= 0, r.upperBound < entries.count else { return [] }
+        var out: [(String, ClosedRange<Int>)] = []
+        var i = r.lowerBound
+        while i <= r.upperBound {
+            let id = entries[i].assetId
+            var j = i
+            while j + 1 <= r.upperBound && entries[j + 1].assetId == id { j += 1 }
+            out.append((id, entries[i].local...entries[j].local))
+            i = j + 1
+        }
+        return out
     }
 }

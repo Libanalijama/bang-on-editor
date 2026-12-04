@@ -54,9 +54,10 @@ struct ChatView: View {
     }
 
     var contextHint: String {
-        guard let words = store.primaryAnalysis?.words else { return "" }
+        let words = store.story.entries
+        guard !words.isEmpty else { return "" }
         if let s = store.selectedWords, s.upperBound < words.count {
-            let text = words[s].map(\.text).joined(separator: " ")
+            let text = words[s].map(\.word.text).joined(separator: " ")
             return "“this” = selected: \(text)"
         }
         if store.selectedClipID != nil { return "“this” = the selected clip" }

@@ -57,6 +57,7 @@ public enum CutReason: String, Codable, CaseIterable {
     case offScript      // chatter, slate talk, talking to crew
     case filler         // um / uh
     case manual         // the editor removed it
+    case otherTake      // this line is used from a different take (another clip)
 
     public var label: String {
         switch self {
@@ -67,6 +68,7 @@ public enum CutReason: String, Codable, CaseIterable {
         case .offScript: return "Off-script"
         case .filler: return "Filler"
         case .manual: return "Removed by you"
+        case .otherTake: return "Other take used"
         }
     }
 }
@@ -123,8 +125,29 @@ public enum Pacing: String, Codable, CaseIterable {
     }
 }
 
+/// One delivery of a line, in one clip: a run of that clip's words.
+public struct TakeRef: Codable, Equatable, Hashable {
+    public var assetId: String
+    public var from: Int
+    public var to: Int
+    public init(assetId: String, from: Int, to: Int) { self.assetId = assetId; self.from = from; self.to = to }
+}
+
+/// The same line said in several takes (across clips). One take is used; the others are left out.
+public struct TakeGroup: Codable, Equatable, Identifiable {
+    public var id: String
+    public var text: String          // the line, as said in the chosen take
+    public var takes: [TakeRef]      // in story order
+    public var chosen: Int           // index into takes
+    public var reason: String        // why that take was chosen
+    public var pinned = false        // the editor picked it; re-matching keeps the choice
+    public init(id: String = UUID().uuidString, text: String, takes: [TakeRef], chosen: Int, reason: String) {
+        self.id = id; self.text = text; self.takes = takes; self.chosen = chosen; self.reason = reason
+    }
+}
+
 public struct Project: Codable {
-    public var version: Int = 1
+    public var version: Int = 2
     public var name: String
     public var media: [MediaAsset]
     public var clips: [Clip]
@@ -136,19 +159,77 @@ public struct Project: Codable {
 
     // The editor's own decisions, layered on top of the automatic cut so they survive re-planning
     // (for example a pacing change).
-    /// Source ranges the editor took out.
+    /// Source ranges the editor took out (each carries its clip's id).
     public var manualRemovals: [RemovedRange] = []
-    /// Source ranges the editor brought back.
-    public var restoredSpans: [TimeSpan] = []
-    /// Source times where the editor split a clip.
-    public var splitPoints: [Double] = []
+    /// Source ranges the editor brought back, per clip.
+    public var restored: [String: [TimeSpan]] = [:]
+    /// Source times where the editor split a clip, per clip.
+    public var splits: [String: [Double]] = [:]
     /// The AI/rules flub findings per asset, kept so re-planning needs no new AI call.
     public var findings: [String: [FlubDetector.Finding]] = [:]
     public var aiProvider: String?
     public var aiError: String?
+    /// Story order of the clips (asset ids). Clips not listed follow in import order.
+    public var order: [String] = []
+    /// Lines said in more than one clip, and which take is used.
+    public var takeGroups: [TakeGroup] = []
+    /// Clips the editor left out of the edit entirely.
+    public var excluded: Set<String> = []
 
     public init(name: String, media: [MediaAsset], clips: [Clip], removed: [RemovedRange], pacing: Pacing) {
         self.name = name; self.media = media; self.clips = clips; self.removed = removed; self.pacing = pacing
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case version, name, media, clips, removed, pacing, notes, createdAt, updatedAt
+        case manualRemovals, restored, splits, findings, aiProvider, aiError, order, takeGroups, excluded
+        // Stage 1–2 files (one clip): read and converted, never written.
+        case restoredSpans, splitPoints
+    }
+
+    /// Reads any project file this app has written, old ones included; missing fields get defaults.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        media = try c.decode([MediaAsset].self, forKey: .media)
+        clips = try c.decodeIfPresent([Clip].self, forKey: .clips) ?? []
+        removed = try c.decodeIfPresent([RemovedRange].self, forKey: .removed) ?? []
+        pacing = try c.decodeIfPresent(Pacing.self, forKey: .pacing) ?? .tight
+        notes = try c.decodeIfPresent([String].self, forKey: .notes) ?? []
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        manualRemovals = try c.decodeIfPresent([RemovedRange].self, forKey: .manualRemovals) ?? []
+        restored = try c.decodeIfPresent([String: [TimeSpan]].self, forKey: .restored) ?? [:]
+        splits = try c.decodeIfPresent([String: [Double]].self, forKey: .splits) ?? [:]
+        findings = try c.decodeIfPresent([String: [FlubDetector.Finding]].self, forKey: .findings) ?? [:]
+        aiProvider = try c.decodeIfPresent(String.self, forKey: .aiProvider)
+        aiError = try c.decodeIfPresent(String.self, forKey: .aiError)
+        order = try c.decodeIfPresent([String].self, forKey: .order) ?? []
+        takeGroups = try c.decodeIfPresent([TakeGroup].self, forKey: .takeGroups) ?? []
+        excluded = try c.decodeIfPresent(Set<String>.self, forKey: .excluded) ?? []
+        if let first = media.first?.id {
+            if let old = try c.decodeIfPresent([TimeSpan].self, forKey: .restoredSpans), !old.isEmpty { restored[first, default: []] += old }
+            if let old = try c.decodeIfPresent([Double].self, forKey: .splitPoints), !old.isEmpty { splits[first, default: []] += old }
+        }
+        version = 2
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(version, forKey: .version); try c.encode(name, forKey: .name); try c.encode(media, forKey: .media)
+        try c.encode(clips, forKey: .clips); try c.encode(removed, forKey: .removed); try c.encode(pacing, forKey: .pacing)
+        try c.encode(notes, forKey: .notes); try c.encode(createdAt, forKey: .createdAt); try c.encode(updatedAt, forKey: .updatedAt)
+        try c.encode(manualRemovals, forKey: .manualRemovals); try c.encode(restored, forKey: .restored)
+        try c.encode(splits, forKey: .splits); try c.encode(findings, forKey: .findings)
+        try c.encodeIfPresent(aiProvider, forKey: .aiProvider); try c.encodeIfPresent(aiError, forKey: .aiError)
+        try c.encode(order, forKey: .order); try c.encode(takeGroups, forKey: .takeGroups); try c.encode(excluded, forKey: .excluded)
+    }
+
+    /// Clips in story order (excluded ones left out).
+    public var storyOrder: [MediaAsset] {
+        let listed = order.compactMap { id in media.first { $0.id == id } }
+        let rest = media.filter { m in !order.contains(m.id) }
+        return (listed + rest).filter { !excluded.contains($0.id) }
     }
 
     public func asset(_ id: String) -> MediaAsset? { media.first { $0.id == id } }

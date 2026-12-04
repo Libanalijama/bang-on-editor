@@ -63,8 +63,8 @@ struct TimelineView: View {
         var start = 0.0
         let vY = Self.ruler
         let aY = Self.ruler + Self.video + Self.gap
-        let analysis = store.primaryAnalysis
         for (i, c) in clips.enumerated() {
+            let analysis = store.analyses[c.assetId]
             let x0 = x(start), x1 = x(start + c.duration)
             let selected = c.id == store.selectedClipID
             let vRect = CGRect(x: x0, y: vY, width: max(1, x1 - x0 - 1), height: Self.video)
@@ -103,8 +103,11 @@ struct TimelineView: View {
                 ctx.fill(path, with: .color(.white.opacity(0.75)))
             }
 
-            // Edit point marker.
-            if i > 0 {
+            // Edit point marker; a change of source clip gets a thicker mark.
+            if i > 0 && clips[i - 1].assetId != c.assetId {
+                ctx.stroke(Path { $0.move(to: CGPoint(x: x0, y: vY - 4)); $0.addLine(to: CGPoint(x: x0, y: aY + Self.audio)) },
+                           with: .color(.orange), lineWidth: 2.5)
+            } else if i > 0 {
                 ctx.stroke(Path { $0.move(to: CGPoint(x: x0, y: vY)); $0.addLine(to: CGPoint(x: x0, y: aY + Self.audio)) },
                            with: .color(.yellow.opacity(0.8)), lineWidth: 1)
             }

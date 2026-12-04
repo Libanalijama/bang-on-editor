@@ -35,7 +35,8 @@ struct BangOnEditorApp: App {
         .handlesExternalEvents(matching: [])
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("Import Clip…") { store.chooseImport() }.keyboardShortcut("i")
+                Button("New Project from Clips…") { store.chooseImport() }.keyboardShortcut("i")
+                Button("Add Clips…") { store.chooseAdd() }.keyboardShortcut("i", modifiers: [.command, .shift]).disabled(store.project == nil)
                 Button("Open Project…") { store.chooseOpen() }.keyboardShortcut("o")
             }
             CommandGroup(replacing: .undoRedo) {
@@ -90,9 +91,22 @@ struct ContentView: View {
             statusBar
         }
         .onDrop(of: [.fileURL], isTargeted: $dropTarget) { providers in
-            guard let p = providers.first else { return false }
-            _ = p.loadObject(ofClass: URL.self) { url, _ in
-                if let url { Task { @MainActor in store.importClip(url) } }
+            // Several files dropped together become one project (or join the open one).
+            let group = DispatchGroup()
+            var urls: [URL] = []
+            let lock = NSLock()
+            for p in providers {
+                group.enter()
+                _ = p.loadObject(ofClass: URL.self) { url, _ in
+                    if let url { lock.lock(); urls.append(url); lock.unlock() }
+                    group.leave()
+                }
+            }
+            group.notify(queue: .main) {
+                let sorted = urls.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+                Task { @MainActor in
+                    if store.project != nil { store.addClips(sorted) } else { store.importClips(sorted) }
+                }
             }
             return true
         }
@@ -168,8 +182,8 @@ struct ContentView: View {
                 Text(store.status).foregroundStyle(.white)
             } else {
                 Image(systemName: "film.stack").font(.system(size: 44)).foregroundStyle(.white.opacity(0.6))
-                Text("Drop a clip here, or").foregroundStyle(.white.opacity(0.8))
-                Button("Import Clip…") { store.chooseImport() }
+                Text("Drop your clips here (one or a whole shoot), or").foregroundStyle(.white.opacity(0.8))
+                Button("Choose Clips…") { store.chooseImport() }
             }
         }
     }

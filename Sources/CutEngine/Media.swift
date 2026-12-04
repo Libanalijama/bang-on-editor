@@ -62,3 +62,19 @@ public enum MediaProbe {
         return "\(safe)_\(String(size, radix: 36))"
     }
 }
+
+/// Clips that can't share a timeline with the first one: a different shape (e.g. vertical) or frame rate.
+public enum MediaCheck {
+    public static func mismatched(_ media: [MediaAsset], order: [String]) -> [MediaAsset] {
+        let ordered = order.compactMap { id in media.first { $0.id == id } }
+        guard let ref = ordered.first(where: { $0.width >= $0.height }) ?? ordered.first else { return [] }
+        return ordered.filter { why($0, against: ref) != nil && $0.id != ref.id }
+    }
+
+    public static func why(_ m: MediaAsset, against ref: MediaAsset?) -> String? {
+        guard let ref else { return nil }
+        if (m.width > m.height) != (ref.width > ref.height) { return "\(m.width)×\(m.height) is a different shape from \(ref.width)×\(ref.height)" }
+        if abs(m.fps - ref.fps) > 0.01 { return String(format: "%.2f fps, the edit is %.2f fps", m.fps, ref.fps) }
+        return nil
+    }
+}

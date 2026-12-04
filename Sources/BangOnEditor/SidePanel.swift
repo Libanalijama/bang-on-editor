@@ -9,6 +9,7 @@ struct SidePanel: View {
         VStack(spacing: 0) {
             Picker("", selection: $tab) {
                 Text("Ask").tag(2)
+                Text("Clips").tag(3)
                 Text("Cuts").tag(0)
                 Text("Transcript").tag(1)
             }
@@ -19,6 +20,7 @@ struct SidePanel: View {
             switch tab {
             case 0: RemovedList(store: store)
             case 1: TranscriptView(store: store)
+            case 3: ClipsView(store: store)
             default: ChatView(store: store)
             }
         }
@@ -50,7 +52,7 @@ struct RemovedList: View {
                                 Text(r.note).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(3)
                             }
                             HStack {
-                                Text("Source \(formatTime(r.span.start))–\(formatTime(r.span.end))")
+                                Text("\(clipName(r.assetId))\(formatTime(r.span.start))–\(formatTime(r.span.end))")
                                     .font(.system(size: 10, design: .monospaced)).foregroundStyle(.tertiary)
                                 Spacer()
                                 Button("Restore") { store.restore(r) }.controlSize(.small)
@@ -66,6 +68,11 @@ struct RemovedList: View {
         }
     }
 
+    func clipName(_ id: String) -> String {
+        guard let p = store.project, p.media.count > 1, let i = p.media.firstIndex(where: { $0.id == id }) else { return "Source " }
+        return "Clip \(i + 1) · "
+    }
+
     func color(_ r: CutReason) -> Color {
         switch r {
         case .silence: return .gray
@@ -75,17 +82,19 @@ struct RemovedList: View {
         case .offScript: return .pink
         case .filler: return .yellow
         case .manual: return .blue
+        case .otherTake: return .teal
         }
     }
 }
 
-/// The transcript, word by word. Kept words are white, cut words are struck through.
-/// Click a word to jump to it; shift-click to select a run; Delete removes it, or Restore brings it back.
+/// The transcript, word by word, clip after clip in story order. Kept words are white, cut words are struck
+/// through. Click a word to jump to it; shift-click to select a run; Delete removes it, or Restore brings it back.
 struct TranscriptView: View {
     @ObservedObject var store: EditorStore
 
     var body: some View {
-        let words = store.primaryAnalysis?.words ?? []
+        let sw = store.story
+        let p = store.project
         VStack(alignment: .leading, spacing: 0) {
             if let sel = store.selectedWords {
                 HStack {
@@ -98,12 +107,21 @@ struct TranscriptView: View {
                 Divider()
             }
             ScrollView {
-                FlowLayout(spacing: 3, lineSpacing: 5) {
-                    ForEach(words.indices, id: \.self) { i in
-                        WordChip(word: words[i], kept: store.isKept(words[i]),
-                                 selected: store.selectedWords?.contains(i) ?? false,
-                                 current: isCurrent(words[i]))
-                            .onTapGesture { tap(i) }
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(p?.storyOrder ?? [], id: \.id) { m in
+                        if let base = sw.start[m.id], let n = store.analyses[m.id]?.words.count {
+                            if (p?.storyOrder.count ?? 0) > 1 {
+                                Text(m.fileName).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                            }
+                            FlowLayout(spacing: 3, lineSpacing: 5) {
+                                ForEach(base..<(base + n), id: \.self) { i in
+                                    WordChip(word: sw.entries[i].word, kept: store.isKept(sw.entries[i]),
+                                             selected: store.selectedWords?.contains(i) ?? false,
+                                             current: isCurrent(sw.entries[i]))
+                                        .onTapGesture { tap(i, sw) }
+                                }
+                            }
+                        }
                     }
                 }
                 .padding(10)
@@ -111,20 +129,116 @@ struct TranscriptView: View {
         }
     }
 
-    func isCurrent(_ w: Word) -> Bool {
-        guard let tl = store.timelineTime(ofSource: (w.start + w.end) / 2) else { return false }
-        let s = store.timelineTime(ofSource: w.start) ?? tl
-        return store.currentTime >= s - 0.02 && store.currentTime < s + (w.end - w.start)
+    func isCurrent(_ e: StoryWords.Entry) -> Bool {
+        guard let s = store.timelineTime(asset: e.assetId, source: e.word.start + 0.001) else { return false }
+        return store.currentTime >= s - 0.02 && store.currentTime < s + (e.word.end - e.word.start)
     }
 
-    func tap(_ i: Int) {
-        let words = store.primaryAnalysis?.words ?? []
+    func tap(_ i: Int, _ sw: StoryWords) {
         if NSEvent.modifierFlags.contains(.shift), let sel = store.selectedWords {
             store.selectedWords = min(sel.lowerBound, i)...max(sel.upperBound, i)
         } else {
             store.selectedWords = i...i
             store.selectedClipID = nil
-            if let t = store.timelineTime(ofSource: words[i].start + 0.001) { store.player.pause(); store.seek(t) }
+            let e = sw.entries[i]
+            if let t = store.timelineTime(asset: e.assetId, source: e.word.start + 0.001) { store.player.pause(); store.seek(t) }
+        }
+    }
+}
+
+/// The clips of the project in story order, and every line that was said in more than one take.
+struct ClipsView: View {
+    @ObservedObject var store: EditorStore
+
+    var body: some View {
+        let p = store.project
+        let media = p?.media ?? []
+        let order = (p?.storyOrder ?? []) + media.filter { m in p?.excluded.contains(m.id) ?? false }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("\(media.count) clip\(media.count == 1 ? "" : "s"), in story order").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button { store.chooseAdd() } label: { Label("Add Clips", systemImage: "plus") }.controlSize(.small)
+                }
+                ForEach(Array(order.enumerated()), id: \.element.id) { k, m in
+                    clipRow(m, number: (media.firstIndex { $0.id == m.id } ?? 0) + 1, position: k, count: order.count,
+                            out: p?.excluded.contains(m.id) ?? false)
+                }
+                Divider().padding(.vertical, 4)
+                takesSection
+            }
+            .padding(10)
+        }
+    }
+
+    func clipRow(_ m: MediaAsset, number: Int, position: Int, count: Int, out: Bool) -> some View {
+        let kept = store.clips.filter { $0.assetId == m.id }.reduce(0) { $0 + $1.duration }
+        let firstLine = store.analyses[m.id]?.words.prefix(9).map(\.text).joined(separator: " ") ?? "Analysing…"
+        let problem = MediaCheck.why(m, against: store.primaryAsset)
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Text("\(number)").font(.system(size: 11, weight: .bold)).frame(width: 18, height: 18)
+                    .background(Circle().fill(out ? Color.gray.opacity(0.3) : Color.accentColor.opacity(0.6)))
+                Text(m.fileName).font(.system(size: 12, weight: .semibold)).lineLimit(1).truncationMode(.middle)
+                Spacer()
+                Button { store.moveClip(m.id, by: -1) } label: { Image(systemName: "chevron.up") }
+                    .buttonStyle(.borderless).disabled(out || position == 0).help("Earlier in the story")
+                Button { store.moveClip(m.id, by: 1) } label: { Image(systemName: "chevron.down") }
+                    .buttonStyle(.borderless).disabled(out || position >= count - 1).help("Later in the story")
+            }
+            Text(out ? "Left out\(problem.map { " — " + $0 } ?? "")"
+                     : String(format: "%@ of %@ used · TC %@", formatTime(kept), formatTime(m.duration), m.startTimecode ?? "none"))
+                .font(.system(size: 10, design: .monospaced)).foregroundStyle(out ? Color.orange : Color.secondary)
+            Text("“\(firstLine)…”").font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
+            HStack {
+                if !out {
+                    Button("Go to") {
+                        if let c = store.clips.firstIndex(where: { $0.assetId == m.id }) {
+                            store.player.pause(); store.seek(store.clips[..<c].reduce(0) { $0 + $1.duration })
+                        }
+                    }.controlSize(.small)
+                }
+                Button(out ? "Put back in" : "Leave out") { store.setExcluded(m.id, !out) }.controlSize(.small)
+            }
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(out ? 0.05 : 0.1)))
+    }
+
+    @ViewBuilder
+    var takesSection: some View {
+        let groups = store.project?.takeGroups ?? []
+        let media = store.project?.media ?? []
+        HStack {
+            Text(groups.isEmpty ? "No line was said in more than one clip." : "Lines with more than one take (\(groups.count))")
+                .font(.caption).foregroundStyle(.secondary)
+            Spacer()
+            if media.count > 1 { Button("Match again") { store.rematchTakes() }.controlSize(.small).help("Your own picks are kept") }
+        }
+        ForEach(groups) { g in
+            VStack(alignment: .leading, spacing: 4) {
+                Text("“\(g.text)”").font(.system(size: 12)).lineLimit(3)
+                Text(g.reason).font(.system(size: 10)).foregroundStyle(g.pinned ? Color.accentColor : Color.secondary)
+                ForEach(Array(g.takes.enumerated()), id: \.offset) { k, t in
+                    let clip = (media.firstIndex { $0.id == t.assetId } ?? 0) + 1
+                    let words = store.analyses[t.assetId]?.words ?? []
+                    let text = t.to < words.count ? words[t.from...t.to].map(\.text).joined(separator: " ") : ""
+                    Button { store.useTake(group: g.id, take: k) } label: {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: k == g.chosen ? "largecircle.fill.circle" : "circle")
+                                .foregroundStyle(k == g.chosen ? Color.accentColor : Color.secondary)
+                            Text("Take \(k + 1) · clip \(clip): \(text)").font(.system(size: 11)).lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(k == g.chosen)
+                    .help(k == g.chosen ? "In use" : "Use this take")
+                }
+            }
+            .padding(8)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.1)))
         }
     }
 }

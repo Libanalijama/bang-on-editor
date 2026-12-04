@@ -40,8 +40,8 @@ final class EditorStore: ObservableObject {
 
     var clips: [Clip] { trimPreview ?? project?.clips ?? [] }
     var duration: Double { clips.reduce(0) { $0 + $1.duration } }
-    var primaryAsset: MediaAsset? { project?.media.first }
-    var primaryAnalysis: MediaAnalysis? { primaryAsset.flatMap { analyses[$0.id] } }
+    /// The clip that sets the edit's frame rate and size: the first in story order.
+    var primaryAsset: MediaAsset? { project?.storyOrder.first ?? project?.media.first }
     var canUndo: Bool { !undoStack.isEmpty }
     var canRedo: Bool { !redoStack.isEmpty }
     var fps: Double { primaryAsset?.fps ?? 30 }
@@ -71,46 +71,76 @@ final class EditorStore: ObservableObject {
 
     // MARK: - Import and analysis
 
-    func importClip(_ url: URL) {
-        let name = url.deletingPathExtension().lastPathComponent
+    /// Starts a new project from one or more clips.
+    func importClips(_ urls: [URL]) {
+        guard let first = urls.first else { return }
+        let name = urls.count == 1 ? first.deletingPathExtension().lastPathComponent : first.deletingLastPathComponent().lastPathComponent
         let stamp = ISO8601DateFormatter().string(from: Date()).prefix(16).replacingOccurrences(of: ":", with: "-")
         let dir = (Self.projectsRoot as NSString).appendingPathComponent("\(name) \(stamp)")
-        runAnalysis(path: url.path, dir: dir, name: name, pacing: project?.pacing ?? .tight)
+        projectDir = dir
+        project = nil
+        analyses = [:]
+        undoStack = []; redoStack = []
+        selectedClipID = nil; selectedWords = nil
+        chat = []
+        analyse(urls, into: dir, name: name)
     }
 
-    private func runAnalysis(path: String, dir: String, name: String, pacing: Pacing) {
+    func importClip(_ url: URL) { importClips([url]) }
+
+    /// Adds clips to the open project (or starts one).
+    func addClips(_ urls: [URL]) {
+        guard project != nil, let dir = projectDir else { importClips(urls); return }
+        let known = Set(project!.media.map(\.path))
+        let fresh = urls.filter { !known.contains($0.path) }
+        guard !fresh.isEmpty else { status = "Those clips are already in the project"; return }
+        analyse(fresh, into: dir, name: project!.name)
+    }
+
+    /// Analyses clips one after another; each joins the edit as soon as it's ready.
+    private func analyse(_ urls: [URL], into dir: String, name: String) {
         busy = true
         errorMessage = nil
-        status = "Starting…"
         player.pause()
+        let pacing = project?.pacing ?? .tight
         Task {
             let analyzer = Analyzer(projectDir: dir)
-            analyzer.progress = { stage in Task { @MainActor in self.status = stage.rawValue + "…" } }
             let started = Date()
-            do {
-                let out = try await analyzer.analyze(path: path, pacing: pacing)
-                var p = Project(name: name, media: [out.asset], clips: out.plan.clips, removed: out.plan.removed, pacing: pacing)
-                p.findings[out.asset.id] = out.flubs.findings
-                p.aiProvider = out.flubs.provider
-                p.aiError = out.flubs.aiError
-                self.projectDir = dir
-                self.analyses = [out.asset.id: out.analysis]
-                self.project = p
-                self.undoStack = []; self.redoStack = []
-                self.selectedClipID = nil; self.selectedWords = nil
-                self.chat = EditAgent.loadHistory(projectDir: dir)
-                self.save()
-                await self.rebuildPlayer(keepTime: 0)
-                let secs = Date().timeIntervalSince(started)
-                let removedSecs = out.asset.duration - p.duration
-                self.status = String(format: "Cut %@ down to %@ (%d edits, %.1fs removed) in %.0fs. %@",
-                                     formatTime(out.asset.duration), formatTime(p.duration), max(0, p.clips.count - 1),
-                                     removedSecs, secs, self.aiSummary)
-            } catch {
-                self.errorMessage = error.localizedDescription
-                self.status = "Import failed"
+            var failed: [String] = []
+            for (k, url) in urls.enumerated() {
+                let label = urls.count > 1 ? "Clip \(k + 1) of \(urls.count) (\(url.lastPathComponent)): " : ""
+                analyzer.progress = { stage in Task { @MainActor in self.status = label + stage.rawValue + "…" } }
+                do {
+                    let out = try await analyzer.analyze(path: url.path, pacing: pacing)
+                    var p = self.project ?? Project(name: name, media: [], clips: [], removed: [], pacing: pacing)
+                    if !p.media.contains(where: { $0.id == out.asset.id }) { p.media.append(out.asset) }
+                    p.findings[out.asset.id] = out.flubs.findings
+                    p.aiProvider = out.flubs.provider ?? p.aiProvider
+                    p.aiError = out.flubs.aiError
+                    self.analyses[out.asset.id] = out.analysis
+                    p.order = ProjectEditor.defaultOrder(p.media)
+                    let wasOut = p.excluded
+                    p.excluded = Set(MediaCheck.mismatched(p.media, order: p.order).map(\.id))
+                        .union(wasOut.filter { id in p.media.contains { $0.id == id } && id != out.asset.id })
+                    ProjectEditor.matchTakes(&p, self.analyses)
+                    self.project = p
+                    self.save()
+                    await self.rebuildPlayer(keepTime: self.currentTime)
+                } catch {
+                    failed.append("\(url.lastPathComponent): \(error.localizedDescription)")
+                }
             }
             self.busy = false
+            guard let p = self.project else {
+                self.errorMessage = failed.joined(separator: "\n"); self.status = "Import failed"; return
+            }
+            let raw = p.storyOrder.reduce(0) { $0 + $1.duration }
+            var msg = String(format: "%@ → %@ from %d clip%@ in %.0fs.", formatTime(raw), formatTime(p.duration),
+                             p.storyOrder.count, p.storyOrder.count == 1 ? "" : "s", Date().timeIntervalSince(started))
+            if !p.takeGroups.isEmpty { msg += " \(p.takeGroups.count) line\(p.takeGroups.count == 1 ? "" : "s") had more than one take." }
+            if !p.excluded.isEmpty { msg += " \(p.excluded.count) clip\(p.excluded.count == 1 ? "" : "s") left out (see Clips)." }
+            self.status = msg + " " + self.aiSummary
+            if !failed.isEmpty { self.errorMessage = "Couldn't import:\n" + failed.joined(separator: "\n") }
         }
     }
 
@@ -247,63 +277,59 @@ final class EditorStore: ObservableObject {
         Task { await rebuildPlayer() }
     }
 
-    /// Runs an edit from the engine on the current project (no undo step of its own).
-    private func edit(_ f: (inout Project, MediaAnalysis) -> Void) {
-        guard var p = project, let a = primaryAnalysis else { return }
-        f(&p, a)
+    /// Runs engine edits on the current project as one undo step.
+    private func change(_ message: String, _ f: (inout Project, ProjectEditor.Analyses) -> Void) {
+        guard var p = project else { return }
+        checkpoint()
+        f(&p, analyses)
         project = p
+        afterEdit(message)
     }
 
     func setPacing(_ pacing: Pacing) {
         guard project != nil, project?.pacing != pacing else { return }
-        checkpoint()
-        edit { ProjectEditor.setPacing(&$0, $1, pacing) }
-        afterEdit("Pacing: \(pacing.label). Now \(formatTime(duration)).")
+        change("Pacing: \(pacing.label).") { ProjectEditor.setPacing(&$0, $1, pacing) }
+        status = "Pacing: \(pacing.label). Now \(formatTime(duration))."
     }
 
-    /// Takes a source range out of the edit.
-    func removeSource(_ span: TimeSpan, note: String) {
-        checkpoint()
-        edit { ProjectEditor.removeSource(&$0, $1, span, note: note) }
-        afterEdit("Removed \(String(format: "%.2fs", span.duration)). ⌘Z to undo.")
+    func removeSource(asset: String, _ span: TimeSpan, note: String) {
+        change("Removed \(String(format: "%.2fs", span.duration)). ⌘Z to undo.") { ProjectEditor.removeSource(&$0, $1, asset: asset, span, note: note) }
     }
 
-    /// Brings a source range back into the edit.
-    func restoreSource(_ span: TimeSpan, message: String = "Restored") {
-        checkpoint()
-        edit { ProjectEditor.restoreSource(&$0, $1, span) }
-        afterEdit("\(message). ⌘Z to undo.")
+    func restoreSource(asset: String, _ span: TimeSpan, message: String = "Restored") {
+        change("\(message). ⌘Z to undo.") { ProjectEditor.restoreSource(&$0, $1, asset: asset, span) }
     }
 
-    func restore(_ r: RemovedRange) { restoreSource(r.span, message: "Restored “\(r.reason.label)”") }
+    func restore(_ r: RemovedRange) { restoreSource(asset: r.assetId, r.span, message: "Restored “\(r.reason.label)”") }
 
     func deleteSelectedClip() {
         guard let id = selectedClipID, let c = clips.first(where: { $0.id == id }) else { return }
         selectedClipID = nil
-        removeSource(TimeSpan(c.srcIn, c.srcOut), note: "Clip deleted on the timeline")
+        removeSource(asset: c.assetId, TimeSpan(c.srcIn, c.srcOut), note: "Clip deleted on the timeline")
     }
 
     func splitAtPlayhead() {
         guard let p = project, let loc = p.locate(currentTime) else { return }
         let c = p.clips[loc.index]
-        guard loc.source > c.srcIn + frame, loc.source < c.srcOut - frame else { status = "Too close to an edit to split"; return }
-        checkpoint()
-        edit { ProjectEditor.split(&$0, $1, atSource: loc.source) }
-        afterEdit("Split at \(formatTime(currentTime, fps: fps))")
+        let fd = p.asset(c.assetId)?.frameDuration ?? frame
+        guard loc.source > c.srcIn + fd, loc.source < c.srcOut - fd else { status = "Too close to an edit to split"; return }
+        change("Split at \(formatTime(currentTime, fps: fps))") { ProjectEditor.split(&$0, $1, asset: c.assetId, atSource: loc.source) }
     }
 
     // Trimming: live preview while dragging, committed as a source decision on release.
     func trimPreview(clipID: String, leftEdge: Bool, delta: Double) {
-        guard let base = project?.clips, let i = base.firstIndex(where: { $0.id == clipID }), let asset = primaryAsset else { return }
+        guard let base = project?.clips, let i = base.firstIndex(where: { $0.id == clipID }),
+              let asset = project?.asset(base[i].assetId) else { return }
         var cl = base
         var c = cl[i]
-        let d = (delta / frame).rounded() * frame
+        let fd = asset.frameDuration
+        let d = (delta / fd).rounded() * fd
         if leftEdge {
-            let lower = i > 0 && cl[i - 1].assetId == c.assetId ? max(0, cl[i - 1].srcOut) : 0
-            c.srcIn = min(max(lower, c.srcIn + d), c.srcOut - frame)
+            let lower = i > 0 && cl[i - 1].assetId == c.assetId && cl[i - 1].srcOut <= c.srcIn ? cl[i - 1].srcOut : 0
+            c.srcIn = min(max(lower, c.srcIn + d), c.srcOut - fd)
         } else {
-            let upper = i + 1 < cl.count && cl[i + 1].assetId == c.assetId ? cl[i + 1].srcIn : asset.duration
-            c.srcOut = max(min(upper, c.srcOut + d), c.srcIn + frame)
+            let upper = i + 1 < cl.count && cl[i + 1].assetId == c.assetId && cl[i + 1].srcIn >= c.srcOut ? cl[i + 1].srcIn : asset.duration
+            c.srcOut = max(min(upper, c.srcOut + d), c.srcIn + fd)
         }
         cl[i] = c
         trimPreview = cl
@@ -313,43 +339,93 @@ final class EditorStore: ObservableObject {
         guard let preview = trimPreview, let old = project?.clips.first(where: { $0.id == clipID }),
               let new = preview.first(where: { $0.id == clipID }) else { trimPreview = nil; return }
         trimPreview = nil
-        if new.srcIn > old.srcIn + 1e-6 { removeSource(TimeSpan(old.srcIn, new.srcIn), note: "Trimmed head") }
-        else if new.srcIn < old.srcIn - 1e-6 { restoreSource(TimeSpan(new.srcIn, old.srcIn), message: "Extended head") }
-        if new.srcOut < old.srcOut - 1e-6 { removeSource(TimeSpan(new.srcOut, old.srcOut), note: "Trimmed tail") }
-        else if new.srcOut > old.srcOut + 1e-6 { restoreSource(TimeSpan(old.srcOut, new.srcOut), message: "Extended tail") }
+        let id = old.assetId
+        guard abs(new.srcIn - old.srcIn) > 1e-6 || abs(new.srcOut - old.srcOut) > 1e-6 else { return }
+        change("Trimmed. ⌘Z to undo.") { p, an in
+            if new.srcIn > old.srcIn + 1e-6 { ProjectEditor.removeSource(&p, an, asset: id, TimeSpan(old.srcIn, new.srcIn), note: "Trimmed head") }
+            else if new.srcIn < old.srcIn - 1e-6 { ProjectEditor.restoreSource(&p, an, asset: id, TimeSpan(new.srcIn, old.srcIn)) }
+            if new.srcOut < old.srcOut - 1e-6 { ProjectEditor.removeSource(&p, an, asset: id, TimeSpan(new.srcOut, old.srcOut), note: "Trimmed tail") }
+            else if new.srcOut > old.srcOut + 1e-6 { ProjectEditor.restoreSource(&p, an, asset: id, TimeSpan(old.srcOut, new.srcOut)) }
+        }
     }
 
-    // Transcript edits.
+    // Transcript edits. `selectedWords` counts words across all clips in story order.
+    var story: StoryWords { StoryWords(project ?? Project(name: "", media: [], clips: [], removed: [], pacing: .tight), analyses) }
+
     func removeSelectedWords() {
-        guard let sel = selectedWords, let a = primaryAnalysis, let asset = primaryAsset else { return }
-        let text = a.words[sel].map(\.text).joined(separator: " ")
+        guard let sel = selectedWords else { return }
+        let sw = story
+        guard sel.upperBound < sw.entries.count else { return }
+        let text = sw.entries[sel].map(\.word.text).joined(separator: " ")
         selectedWords = nil
-        removeSource(ProjectEditor.removalSpan(a, sel, assetDuration: asset.duration, pacing: project?.pacing ?? .tight), note: "“\(text)”")
+        change("Removed “\(text.prefix(40))”. ⌘Z to undo.") { p, an in
+            for part in sw.split(sel) { ProjectEditor.removeWords(&p, an, asset: part.assetId, part.range, note: "“\(text)”") }
+        }
     }
 
     func restoreSelectedWords() {
-        guard let sel = selectedWords, let a = primaryAnalysis, let asset = primaryAsset else { return }
+        guard let sel = selectedWords else { return }
+        let sw = story
+        guard sel.upperBound < sw.entries.count else { return }
         selectedWords = nil
-        restoreSource(ProjectEditor.restoreSpan(a, sel, assetDuration: asset.duration, pacing: project?.pacing ?? .tight), message: "Restored words")
+        change("Restored words. ⌘Z to undo.") { p, an in
+            for part in sw.split(sel) { ProjectEditor.restoreWords(&p, an, asset: part.assetId, part.range) }
+        }
     }
 
-    func isKept(_ word: Word) -> Bool { ProjectEditor.isKept(word, in: clips) }
+    func isKept(_ e: StoryWords.Entry) -> Bool { ProjectEditor.isKept(e.word, asset: e.assetId, in: clips) }
 
-    func timelineTime(ofSource s: Double) -> Double? {
-        guard let asset = primaryAsset else { return nil }
+    // Clips and takes.
+    func useTake(group: String, take: Int) {
+        change("Using another take. ⌘Z to undo.") { ProjectEditor.useTake(&$0, $1, group: group, take: take) }
+        if let g = project?.takeGroups.first(where: { $0.id == group }) {
+            let t = g.takes[g.chosen]
+            if let w = analyses[t.assetId]?.words { player.pause(); seek(max(0, playPoint(asset: t.assetId, source: w[t.from].start) - 1)) }
+        }
+    }
+
+    func setExcluded(_ assetId: String, _ out: Bool) {
+        let name = project?.asset(assetId)?.fileName ?? "clip"
+        change(out ? "Left out \(name)" : "Put back \(name)") { ProjectEditor.setExcluded(&$0, $1, asset: assetId, out) }
+    }
+
+    /// Moves a clip earlier (-1) or later (+1) in the story.
+    func moveClip(_ assetId: String, by delta: Int) {
+        guard let p = project else { return }
+        var ids = p.storyOrder.map(\.id) + p.media.map(\.id).filter { id in !p.storyOrder.contains { $0.id == id } }
+        guard let i = ids.firstIndex(of: assetId) else { return }
+        let j = max(0, min(ids.count - 1, i + delta))
+        guard i != j else { return }
+        ids.swapAt(i, j)
+        change("Moved \(p.asset(assetId)?.fileName ?? "clip")") { ProjectEditor.setOrder(&$0, $1, ids) }
+    }
+
+    func rematchTakes() {
+        change("Takes matched again (your picks kept)") { ProjectEditor.matchTakes(&$0, $1) }
+    }
+
+    /// Timeline time of a moment in a clip, if it's in the edit.
+    func timelineTime(asset: String, source s: Double) -> Double? {
         var t = 0.0
         for c in clips {
-            if c.assetId == asset.id && s >= c.srcIn && s < c.srcOut { return t + (s - c.srcIn) }
+            if c.assetId == asset && s >= c.srcIn && s < c.srcOut { return t + (s - c.srcIn) }
             t += c.duration
         }
         return nil
     }
 
     /// Where a removed source range sits in the edit: the edit point it was cut out at.
-    func editPoint(forRemoved r: RemovedRange) -> Double {
-        var t = 0.0
-        for c in clips { if c.srcIn >= r.span.end - 1e-3 { return t }; t += c.duration }
-        return t
+    func editPoint(forRemoved r: RemovedRange) -> Double { playPoint(asset: r.assetId, source: r.span.end - 1e-3) }
+
+    /// Timeline time where a moment of a clip is, or where it would be (the next kept moment of that clip).
+    func playPoint(asset: String, source s: Double) -> Double {
+        if let t = timelineTime(asset: asset, source: s) { return t }
+        var t = 0.0, best: Double?
+        for c in clips {
+            if c.assetId == asset && c.srcIn >= s { best = best.map { min($0, t) } ?? t }
+            t += c.duration
+        }
+        return best ?? t
     }
 
     // MARK: - Plain-English editing
@@ -358,8 +434,8 @@ final class EditorStore: ObservableObject {
     /// offered as a suggestion, answered, or turned into one short question.
     func sendChat(_ text: String) {
         let request = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !request.isEmpty, !chatBusy, let p = project, let a = primaryAnalysis else { return }
-        let ctx = EditAgent.Context(project: p, analysis: a, playhead: currentTime, selection: selectedWords,
+        guard !request.isEmpty, !chatBusy, let p = project, !analyses.isEmpty else { return }
+        let ctx = EditAgent.Context(project: p, analyses: analyses, playhead: currentTime, selection: selectedWords,
                                     selectedClipID: selectedClipID, history: chat)
         chat.append(EditAgent.Turn(role: "user", text: request))
         saveChat()
@@ -377,7 +453,7 @@ final class EditorStore: ObservableObject {
                     self.chat.append(t)
                     self.status = "AI unavailable"
                 case .success(let ans):
-                    self.handle(ans, basedOn: p)
+                    self.handle(ans)
                     self.status = String(format: "Answered in %.0fs", Date().timeIntervalSince(started))
                 }
                 self.saveChat()
@@ -385,14 +461,14 @@ final class EditorStore: ObservableObject {
         }
     }
 
-    private func handle(_ ans: EditAgent.Answer, basedOn asked: Project) {
+    private func handle(_ ans: EditAgent.Answer) {
         var turn = EditAgent.Turn(role: "editor", text: ans.reply)
         turn.mode = ans.mode
         switch ans.mode {
         case "apply":
             // The editor may have changed the cut while the AI was thinking: apply to what's there now.
-            guard let a = primaryAnalysis, let cur = project else { break }
-            let out = EditAgent.apply(ans.operations, to: cur, analysis: a)
+            guard let cur = project else { break }
+            let out = EditAgent.apply(ans.operations, to: cur, analyses: analyses)
             if out.undo {
                 if canUndo { undo(); turn.applied = ["Undid the last change"] } else { turn.text += " (There's nothing to undo.)" }
             } else if EditAgent.isDrastic(before: cur, after: out.project) {
@@ -401,9 +477,13 @@ final class EditorStore: ObservableObject {
             } else if !out.applied.isEmpty {
                 commit(out, into: &turn)
             }
-            if let wi = out.seekWord, let w = primaryAnalysis?.words[wi] {
-                player.pause()
-                seek(timelineTime(ofSource: w.start + 0.001) ?? playPoint(forSource: w.start))
+            if let wi = out.seekWord {
+                let sw = story
+                if wi < sw.entries.count {
+                    let e = sw.entries[wi]
+                    player.pause()
+                    seek(playPoint(asset: e.assetId, source: e.word.start + 0.001))
+                }
             }
             if !out.rejected.isEmpty { turn.text += " (Skipped: \(out.rejected.joined(separator: "; ")))" }
         case "suggest":
@@ -422,13 +502,14 @@ final class EditorStore: ObservableObject {
         project = out.project
         turn.applied = out.applied
         turn.previewAt = out.previewAt
+        turn.previewAsset = out.previewAsset
         afterEdit(out.applied.count == 1 ? out.applied[0] + ". ⌘Z to undo." : "\(out.applied.count) changes. ⌘Z undoes them all.")
-        if let s = out.previewAt { player.pause(); seek(max(0, playPoint(forSource: s) - 2)) }
+        if let s = out.previewAt, let a = out.previewAsset { player.pause(); seek(max(0, playPoint(asset: a, source: s) - 2)) }
     }
 
     private func setSuggestion(_ ops: [EditAgent.Operation], on turn: inout EditAgent.Turn) {
-        guard let p = project, let a = primaryAnalysis else { return }
-        let preview = EditAgent.apply(ops, to: p, analysis: a)
+        guard let p = project else { return }
+        let preview = EditAgent.apply(ops, to: p, analyses: analyses)
         guard !preview.applied.isEmpty else { return }
         turn.suggested = ops
         turn.suggestedPreview = preview.applied
@@ -444,8 +525,8 @@ final class EditorStore: ObservableObject {
 
     /// Applies a suggestion the editor accepted.
     func applySuggestion(_ turnID: String) {
-        guard let i = chat.firstIndex(where: { $0.id == turnID }), let a = primaryAnalysis, let cur = project else { return }
-        let out = EditAgent.apply(chat[i].suggested, to: cur, analysis: a)
+        guard let i = chat.firstIndex(where: { $0.id == turnID }), let cur = project else { return }
+        let out = EditAgent.apply(chat[i].suggested, to: cur, analyses: analyses)
         chat[i].suggested = []
         var turn = EditAgent.Turn(role: "editor", text: out.applied.isEmpty ? "Nothing to change — that's already how the edit is." : "Done.")
         if !out.applied.isEmpty { commit(out, into: &turn) }
@@ -465,7 +546,8 @@ final class EditorStore: ObservableObject {
     /// Plays from just before a change so the editor can hear the join.
     func preview(_ turn: EditAgent.Turn) {
         guard let s = turn.previewAt else { return }
-        seek(max(0, playPoint(forSource: s) - 2))
+        let asset = turn.previewAsset ?? project?.media.first?.id ?? ""
+        seek(max(0, playPoint(asset: asset, source: s) - 2))
         player.play()
     }
 
@@ -474,16 +556,6 @@ final class EditorStore: ObservableObject {
     private func saveChat() {
         guard let dir = projectDir else { return }
         EditAgent.saveHistory(chat, projectDir: dir)
-    }
-
-    /// Timeline time where a source moment is, or where it would be (the edit point it was cut at).
-    func playPoint(forSource s: Double) -> Double {
-        var t = 0.0
-        for c in clips {
-            if s < c.srcOut { return t + max(0, s - c.srcIn) }
-            t += c.duration
-        }
-        return t
     }
 
     // MARK: - Export
@@ -530,9 +602,19 @@ final class EditorStore: ObservableObject {
     func chooseImport() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.movie, .mpeg4Movie, .quickTimeMovie]
-        panel.allowsMultipleSelection = false
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        importClip(url)
+        panel.allowsMultipleSelection = true
+        panel.message = "Choose one clip, or every clip of a shoot"
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        importClips(panel.urls)
+    }
+
+    func chooseAdd() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.movie, .mpeg4Movie, .quickTimeMovie]
+        panel.allowsMultipleSelection = true
+        panel.message = "Add clips to this project"
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        addClips(panel.urls)
     }
 
     func chooseOpen() {

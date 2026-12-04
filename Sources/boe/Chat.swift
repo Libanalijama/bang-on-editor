@@ -11,10 +11,11 @@ func runChat(_ args: [String]) {
     let dir = (path as NSString).deletingLastPathComponent
     let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
     let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]; enc.dateEncodingStrategy = .iso8601
-    guard let d = FileManager.default.contents(atPath: path), var project = try? dec.decode(Project.self, from: d),
-          let asset = project.media.first, let analysis = Analyzer(projectDir: dir).loadAnalysis(asset) else {
+    guard let d = FileManager.default.contents(atPath: path), var project = try? dec.decode(Project.self, from: d) else {
         print("can't open \(path)"); exit(1)
     }
+    var analyses: [String: MediaAnalysis] = [:]
+    for m in project.media { if let a = Analyzer(projectDir: dir).loadAnalysis(m) { analyses[m.id] = a } }
     let undoPath = dir + "/undo.json"
     var undoStack = (FileManager.default.contents(atPath: undoPath).flatMap { try? dec.decode([Project].self, from: $0) }) ?? []
 
@@ -28,7 +29,7 @@ func runChat(_ args: [String]) {
     if let n = Int(opt("--clip") ?? ""), n >= 1, n <= project.clips.count { clipID = project.clips[n - 1].id }
 
     var history = EditAgent.loadHistory(projectDir: dir)
-    let ctx = EditAgent.Context(project: project, analysis: analysis, playhead: playhead, selection: selection,
+    let ctx = EditAgent.Context(project: project, analyses: analyses, playhead: playhead, selection: selection,
                                 selectedClipID: clipID, history: history)
     let t0 = Date()
     var answer: EditAgent.Answer
@@ -48,7 +49,7 @@ func runChat(_ args: [String]) {
     print(String(format: "[%@ · %.1fs · mode %@]", answer.provider, secs, answer.mode))
     print("REPLY  \(answer.reply)")
     if answer.mode == "apply" {
-        let out = EditAgent.apply(answer.operations, to: project, analysis: analysis)
+        let out = EditAgent.apply(answer.operations, to: project, analyses: analyses)
         if out.undo, let prev = undoStack.popLast() {
             project = prev
             turn.applied = ["Undid the last change"]
@@ -61,7 +62,7 @@ func runChat(_ args: [String]) {
             project = out.project
             turn.applied = out.applied
         }
-        if let s = out.seekWord { print("SEEK   word \(s) “\(analysis.words[s].text)”") }
+        if let s = out.seekWord { print("SEEK   word \(s) “\(StoryWords(project, analyses).entries[s].word.text)”") }
         for r in out.rejected { print("SKIPPED \(r)") }
     } else if answer.mode == "suggest" {
         turn.suggested = answer.operations
@@ -72,19 +73,30 @@ func runChat(_ args: [String]) {
     }
     for a in turn.applied { print("DONE   \(a)") }
     if !turn.suggested.isEmpty {
-        let preview = EditAgent.apply(turn.suggested, to: project, analysis: analysis)
+        let preview = EditAgent.apply(turn.suggested, to: project, analyses: analyses)
         for a in preview.applied { print("SUGGEST \(a)") }
         print(String(format: "        would make it %.1fs (now %.1fs)", preview.project.duration, project.duration))
     }
     if !turn.suggested.isEmpty {
-        let pv = EditAgent.apply(turn.suggested, to: project, analysis: analysis)
+        let pv = EditAgent.apply(turn.suggested, to: project, analyses: analyses)
         turn.suggestedPreview = pv.applied
         turn.suggestedDuration = pv.project.duration
     }
     history.append(turn)
-    EditAgent.saveHistory(history, projectDir: dir)
+    if opt("--ops") == nil { EditAgent.saveHistory(history, projectDir: dir) }  // engine tests leave the conversation alone
     try? enc.encode(undoStack.suffix(50)).write(to: URL(fileURLWithPath: undoPath))
     try? enc.encode(project).write(to: URL(fileURLWithPath: path))
     print(String(format: "EDIT   %.2fs → %.2fs, %d clips", before, project.duration, project.clips.count))
-    print("CHECK  " + EditCheck.check(clips: project.clips, analysis: analysis, duration: asset.duration).description.replacingOccurrences(of: "\n", with: " | "))
+    printCheck(project, analyses)
+}
+
+/// The edit check for every clip in the project.
+func printCheck(_ p: Project, _ an: [String: MediaAnalysis]) {
+    for m in p.media {
+        guard let a = an[m.id] else { continue }
+        let mine = p.clips.filter { $0.assetId == m.id }
+        guard !mine.isEmpty else { continue }
+        let c = EditCheck.check(clips: mine, analysis: a, duration: m.duration)
+        print("CHECK  \(m.fileName): " + c.description.replacingOccurrences(of: "\n", with: " | ").replacingOccurrences(of: "Longest.*", with: "", options: .regularExpression))
+    }
 }
