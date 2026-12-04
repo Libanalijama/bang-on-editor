@@ -28,6 +28,14 @@ func runChat(_ args: [String]) {
     var clipID: String?
     if let n = Int(opt("--clip") ?? ""), n >= 1, n <= project.clips.count { clipID = project.clips[n - 1].id }
 
+    if let b = opt("--add-broll") {
+        // Adds a clip as B-roll (pictures to lay over the story).
+        let sema = DispatchSemaphore(value: 0)
+        var got: MediaAsset?
+        Task { got = try? await MediaProbe.probe(path: URL(fileURLWithPath: b).standardizedFileURL.path); sema.signal() }
+        sema.wait()
+        if let m = got, !project.media.contains(where: { $0.id == m.id }) { project.media.append(m); project.broll.insert(m.id) }
+    }
     var history = EditAgent.loadHistory(projectDir: dir)
     let ctx = EditAgent.Context(project: project, analyses: analyses, playhead: playhead, selection: selection,
                                 selectedClipID: clipID, history: history)
@@ -83,7 +91,21 @@ func runChat(_ args: [String]) {
         turn.suggestedDuration = pv.project.duration
     }
     history.append(turn)
-    if opt("--ops") == nil { EditAgent.saveHistory(history, projectDir: dir) }  // engine tests leave the conversation alone
+    if opt("--ops") == nil { EditAgent.saveHistory(history, projectDir: dir) }
+    if let out = opt("--export") {
+        // Renders the edit (movie + OTIO) to check what the timeline really plays.
+        let sema = DispatchSemaphore(value: 0)
+        let proj = project
+        Task {
+            do {
+                try await Exporter.exportMovie(proj, to: out, preset: .h264High) { _ in }
+                try Exporter.writeOTIO(proj, to: (out as NSString).deletingPathExtension + ".otio")
+                print("EXPORTED \(out)")
+            } catch { print("EXPORT FAILED \(error.localizedDescription)") }
+            sema.signal()
+        }
+        sema.wait()
+    }  // engine tests leave the conversation alone
     try? enc.encode(undoStack.suffix(50)).write(to: URL(fileURLWithPath: undoPath))
     try? enc.encode(project).write(to: URL(fileURLWithPath: path))
     print(String(format: "EDIT   %.2fs → %.2fs, %d clips", before, project.duration, project.clips.count))

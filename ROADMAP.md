@@ -132,17 +132,31 @@ signing it off on real footage.
 |---|---|---|---|
 | 3 ✅ | **All your footage** | Many clips per project (bins); transcribes all of them; picks the best take of each line across takes and days; assembles the story; script import to cut against | 2× |
 | 4 ✅ | **Multicam** | Sync angles by their audio (and timecode when present); auto-cut to whoever is speaking; switch angles on the timeline and by asking ("stay on the wide here") | 2–3× |
-| 5 | **Proper timeline** | Multiple video and audio tracks; B-roll on V2; move/ripple/roll edits; J and L cuts; transitions; markers | 2× |
+| 5 ✅ | **Proper timeline** | Multiple video and audio tracks; B-roll on V2; move/ripple/roll edits; J and L cuts; transitions; markers | 2× |
 | 6 | **Original graphics** | Titles, lower thirds, animated stats and callouts built from scratch for each request (HyperFrames/GSAP from HyperCut), rendered and placed on the timeline, editable afterwards | 2–3× |
 | 7 | **Sound and captions** | Music with ducking under speech, broadcast loudness, sound effects, caption generation and styling | 1.5× |
 | 8 | **Style and references** | "Cut it like this video": analyse a reference's pacing, shot length and graphics style and apply it | 1.5× |
 | 9 | **Real-world scale** | Hours of 4K; proxies for smooth playback; background analysis; crash safety and project versions; speed and memory | 2× |
 
-### Stage 5 plan (next): proper timeline
-1. Multiple video and audio tracks; B-roll on V2 over the A-roll.
-2. Move, ripple, roll and slip edits; J and L cuts (sound leads or trails the picture).
-3. Transitions (dissolve, dip) and markers.
-4. Ask panel drives them ("put the trampoline shot over this line", "let his voice start before the cut").
+### Stage 5 done: proper timeline
+- **B-roll on V2**, pinned to a moment of the main footage, so it moves with every later edit (and drops off if its moment is cut). Timeline ▸ Add B-roll at Playhead… (⌘⇧B), drag in the V2 lane to move, ⌫ to remove. Ask: "put clip 3 over words 40–55".
+- **Dissolves** at any cut (⌘T toggles 0.5 s at the nearest cut; Ask: "dissolve 1 s at word 120"). Drawn as a bow-tie on the cut.
+- **J and L cuts**: ⌥⌘[ sound earlier, ⌥⌘] sound later, 0.25 s a press; cyan line on A1 shows the sound's own edge. Ask: "let his voice start half a second before the cut".
+- **Markers**: M at the playhead or by asking; red flags on the ruler, exported to OTIO.
+- Dissolves and J/L use the footage outside each cut, so the timeline length never changes; both are clamped to what the files actually have.
+- Export: the movie renders all of it; the .otio carries V1 with SMPTE dissolves, V2 B-roll, A1 with J/L offsets, and markers.
+- 4 new tests (33 in total).
+
+**Not done / gaps**
+- Roll and slip edits as separate tools: the edit model keeps source decisions, so trimming either side of a cut already does a roll's job; a dedicated roll/slip drag is left for later.
+- Dip-to-black transitions and B-roll sound (B-roll is silent by default; volume field exists, no UI).
+- The .otio hasn't been opened in Resolve/Premiere yet; check it before relying on it.
+- B-roll is placed full-frame (scaled to fit); no picture-in-picture or position controls.
+
+### Stage 6 plan (next): original graphics
+1. Titles, lower thirds, callouts and animated stats generated per request (HyperFrames/GSAP), rendered to alpha video.
+2. Placed on the overlay track pinned to the story like B-roll, editable by asking ("make the lower third say …").
+3. Brand defaults for Bang On (fonts, colours) set once.
 
 ### Biggest risks
 1. "High-end" is taste, not a feature: it needs tuning on real footage over weeks, after the build.
@@ -158,3 +172,4 @@ signing it off on real footage.
 | Stage 3 | ~18 min | 28% (0→28%) | 3% (14→17%) |
 | Stage 4 | ~18 min | 16% (28→44%) | 2% (17→19%) |
 | Stage 4 fixes | ~15 min of work (plus an SSD disconnect) | 4% (44→48%) | 1% (19→20%) |
+| Stage 5 | ~10 min | 10% (48→58%) | 1% (20→21%) |

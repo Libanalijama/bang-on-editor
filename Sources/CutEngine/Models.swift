@@ -131,6 +131,48 @@ public struct AngleOverride: Codable, Equatable {
     public init(span: TimeSpan, angle: String) { self.span = span; self.angle = angle }
 }
 
+/// A shot laid over the main story on track V2 (B-roll). It is pinned to a moment of the main footage
+/// (`anchorAsset` at `anchorSource`), so it moves with the edit when cuts or pacing change.
+public struct Overlay: Codable, Equatable, Identifiable {
+    public var id: String
+    public var assetId: String
+    public var srcIn: Double
+    public var srcOut: Double
+    public var anchorAsset: String
+    public var anchorSource: Double
+    /// Sound of the B-roll itself (0 = muted, the usual).
+    public var volume: Float = 0
+    public var duration: Double { srcOut - srcIn }
+    public init(id: String = UUID().uuidString, assetId: String, srcIn: Double, srcOut: Double, anchorAsset: String, anchorSource: Double) {
+        self.id = id; self.assetId = assetId; self.srcIn = srcIn; self.srcOut = srcOut
+        self.anchorAsset = anchorAsset; self.anchorSource = anchorSource
+    }
+}
+
+/// How one cut plays. The cut is found by the clip that starts there (`assetId`, its source time `at`).
+public struct CutStyle: Codable, Equatable {
+    public var assetId: String
+    public var at: Double
+    /// Cross-dissolve length in seconds (0 = straight cut). Uses footage just outside the cut.
+    public var dissolve: Double = 0
+    /// Sound leads the picture by this many seconds (a J-cut); negative = sound trails (an L-cut).
+    public var audioLead: Double = 0
+    public init(assetId: String, at: Double, dissolve: Double = 0, audioLead: Double = 0) {
+        self.assetId = assetId; self.at = at; self.dissolve = dissolve; self.audioLead = audioLead
+    }
+}
+
+/// A note pinned to a moment of the footage.
+public struct Marker: Codable, Equatable, Identifiable {
+    public var id: String
+    public var assetId: String
+    public var source: Double
+    public var note: String
+    public init(id: String = UUID().uuidString, assetId: String, source: Double, note: String) {
+        self.id = id; self.assetId = assetId; self.source = source; self.note = note
+    }
+}
+
 /// Cameras that filmed the same moment, synced by their sound.
 public struct MulticamGroup: Codable, Equatable, Identifiable {
     public var id: String
@@ -224,6 +266,11 @@ public struct Project: Codable {
     public var excluded: Set<String> = []
     /// Multicam groups: angles other than each group's sound angle don't appear in the story by themselves.
     public var multicam: [MulticamGroup] = []
+    /// B-roll laid over the story (track V2), clips imported as B-roll, cut styles and markers.
+    public var overlays: [Overlay] = []
+    public var broll: Set<String> = []
+    public var cutStyles: [CutStyle] = []
+    public var markers: [Marker] = []
 
     public init(name: String, media: [MediaAsset], clips: [Clip], removed: [RemovedRange], pacing: Pacing) {
         self.name = name; self.media = media; self.clips = clips; self.removed = removed; self.pacing = pacing
@@ -231,7 +278,7 @@ public struct Project: Codable {
 
     enum CodingKeys: String, CodingKey {
         case version, name, media, clips, removed, pacing, notes, createdAt, updatedAt
-        case manualRemovals, restored, splits, findings, aiProvider, aiError, order, takeGroups, excluded, multicam
+        case manualRemovals, restored, splits, findings, aiProvider, aiError, order, takeGroups, excluded, multicam, overlays, broll, cutStyles, markers
         // Stage 1–2 files (one clip): read and converted, never written.
         case restoredSpans, splitPoints
     }
@@ -257,6 +304,10 @@ public struct Project: Codable {
         takeGroups = try c.decodeIfPresent([TakeGroup].self, forKey: .takeGroups) ?? []
         excluded = try c.decodeIfPresent(Set<String>.self, forKey: .excluded) ?? []
         multicam = try c.decodeIfPresent([MulticamGroup].self, forKey: .multicam) ?? []
+        overlays = try c.decodeIfPresent([Overlay].self, forKey: .overlays) ?? []
+        broll = try c.decodeIfPresent(Set<String>.self, forKey: .broll) ?? []
+        cutStyles = try c.decodeIfPresent([CutStyle].self, forKey: .cutStyles) ?? []
+        markers = try c.decodeIfPresent([Marker].self, forKey: .markers) ?? []
         if let first = media.first?.id {
             if let old = try c.decodeIfPresent([TimeSpan].self, forKey: .restoredSpans), !old.isEmpty { restored[first, default: []] += old }
             if let old = try c.decodeIfPresent([Double].self, forKey: .splitPoints), !old.isEmpty { splits[first, default: []] += old }
@@ -274,6 +325,8 @@ public struct Project: Codable {
         try c.encodeIfPresent(aiProvider, forKey: .aiProvider); try c.encodeIfPresent(aiError, forKey: .aiError)
         try c.encode(order, forKey: .order); try c.encode(takeGroups, forKey: .takeGroups); try c.encode(excluded, forKey: .excluded)
         try c.encode(multicam, forKey: .multicam)
+        try c.encode(overlays, forKey: .overlays); try c.encode(broll, forKey: .broll)
+        try c.encode(cutStyles, forKey: .cutStyles); try c.encode(markers, forKey: .markers)
     }
 
     /// Clips in story order (excluded ones and the extra angles of multicam groups left out).
@@ -281,7 +334,31 @@ public struct Project: Codable {
         let listed = order.compactMap { id in media.first { $0.id == id } }
         let rest = media.filter { m in !order.contains(m.id) }
         let angles = Set(multicam.flatMap { g in g.angles.map(\.assetId).filter { $0 != g.audio } })
-        return (listed + rest).filter { !excluded.contains($0.id) && !angles.contains($0.id) }
+        return (listed + rest).filter { !excluded.contains($0.id) && !angles.contains($0.id) && !broll.contains($0.id) }
+    }
+
+    /// Timeline time of a moment of the footage, if that moment is in the edit.
+    public func timelineTime(asset: String, source s: Double) -> Double? {
+        var t = 0.0
+        for c in clips {
+            if c.assetId == asset && s >= c.srcIn - 1e-6 && s < c.srcOut { return t + max(0, s - c.srcIn) }
+            t += c.duration
+        }
+        return nil
+    }
+
+    /// Where each B-roll shot sits on the timeline now (shots whose moment was cut out are left off).
+    public var placedOverlays: [(overlay: Overlay, start: Double)] {
+        overlays.compactMap { o in timelineTime(asset: o.anchorAsset, source: o.anchorSource).map { (o, $0) } }
+            .filter { $0.start < duration }
+    }
+
+    /// The style of the cut where clip `i` starts (straight cut if none was set). Matched within 0.3 s of
+    /// source time, so a pacing change that nudges the cut doesn't lose it.
+    public func style(at i: Int) -> CutStyle? {
+        guard i > 0, i < clips.count else { return nil }
+        let c = clips[i]
+        return cutStyles.last { $0.assetId == c.assetId && abs($0.at - c.srcIn) < 0.3 }
     }
 
     public func group(of assetId: String) -> MulticamGroup? {

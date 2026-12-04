@@ -143,6 +143,44 @@ public enum ProjectEditor {
         matchTakes(&p, an)
     }
 
+    // MARK: - Timeline (B-roll, cut styles, markers). None of these change the story's cut.
+
+    /// Lays a B-roll shot over the story from a moment of the main footage, `length` seconds long.
+    @discardableResult
+    public static func addOverlay(_ p: inout Project, asset: String, srcIn: Double, length: Double,
+                                  anchorAsset: String, anchorSource: Double) -> String? {
+        guard let m = p.asset(asset), length > 0.1 else { return nil }
+        let s = max(0, min(srcIn, m.duration - 0.1))
+        let o = Overlay(assetId: asset, srcIn: s, srcOut: min(m.duration, s + length), anchorAsset: anchorAsset, anchorSource: anchorSource)
+        p.overlays.append(o)
+        return o.id
+    }
+
+    public static func removeOverlay(_ p: inout Project, id: String) { p.overlays.removeAll { $0.id == id } }
+
+    /// Moves a B-roll shot to start at a new moment of the main footage.
+    public static func moveOverlay(_ p: inout Project, id: String, anchorAsset: String, anchorSource: Double) {
+        guard let i = p.overlays.firstIndex(where: { $0.id == id }) else { return }
+        p.overlays[i].anchorAsset = anchorAsset; p.overlays[i].anchorSource = anchorSource
+    }
+
+    /// Sets how the cut where clip `i` starts plays: a dissolve (seconds, 0 = straight cut) and/or the sound
+    /// leading (J-cut, > 0) or trailing (L-cut, < 0) the picture. Nil leaves that part as it is.
+    public static func setCutStyle(_ p: inout Project, at i: Int, dissolve: Double? = nil, audioLead: Double? = nil) {
+        guard i > 0, i < p.clips.count else { return }
+        let c = p.clips[i]
+        var st = p.style(at: i) ?? CutStyle(assetId: c.assetId, at: c.srcIn)
+        p.cutStyles.removeAll { $0.assetId == c.assetId && abs($0.at - c.srcIn) < 0.3 }
+        st.at = c.srcIn
+        if let d = dissolve { st.dissolve = max(0, min(3, d)) }
+        if let l = audioLead { st.audioLead = max(-3, min(3, l)) }
+        if st.dissolve > 0 || st.audioLead != 0 { p.cutStyles.append(st) }
+    }
+
+    public static func addMarker(_ p: inout Project, asset: String, source: Double, note: String) {
+        p.markers.append(Marker(assetId: asset, source: source, note: note))
+    }
+
     /// Story order from the camera: timecode where both clips have it, otherwise file name.
     public static func defaultOrder(_ media: [MediaAsset]) -> [String] {
         media.sorted { x, y in

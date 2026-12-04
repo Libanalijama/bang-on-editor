@@ -52,6 +52,16 @@ struct BangOnEditorApp: App {
                     Button("Pacing: \(p.label)") { store.setPacing(p) }
                 }
             }
+            CommandMenu("Timeline") {
+                Button("Add B-roll at Playhead…") { store.chooseBroll() }.keyboardShortcut("b", modifiers: [.command, .shift]).disabled(store.project == nil)
+                Button("Remove Selected B-roll  (⌫)") { store.removeSelectedOverlay() }.disabled(store.selectedOverlayID == nil)
+                Divider()
+                Button("Dissolve at Nearest Cut") { store.toggleDissolve() }.keyboardShortcut("t")
+                Button("Sound Earlier at Nearest Cut (J-cut)") { store.nudgeSound(0.25) }.keyboardShortcut("[", modifiers: [.command, .option])
+                Button("Sound Later at Nearest Cut (L-cut)") { store.nudgeSound(-0.25) }.keyboardShortcut("]", modifiers: [.command, .option])
+                Divider()
+                Button("Add Marker  (M)") { store.addMarkerHere() }
+            }
             CommandMenu("Export") {
                 Button("Movie — HEVC, full resolution…") { store.exportMovie(.hevcHigh) }.keyboardShortcut("e")
                 Button("Movie — ProRes 422 master…") { store.exportMovie(.proResMaster) }

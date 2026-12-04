@@ -75,10 +75,14 @@ public enum EditAgent {
         public var clip: Int?          // exclude_clip / include_clip: 1-based clip number
         public var order: [Int]?       // set_order: clip numbers in the new order
         public var angle: Int?         // angle: 1-based angle number of the multicam group
+        public var seconds: Double?    // dissolve length, or audio_lead (J > 0, L < 0)
+        public var start: Double?      // broll: where in the B-roll clip to start (seconds)
         public init(op: String, from: Int? = nil, to: Int? = nil, id: String? = nil, pacing: String? = nil, index: Int? = nil,
-                    note: String? = nil, take: Int? = nil, clip: Int? = nil, order: [Int]? = nil, angle: Int? = nil) {
+                    note: String? = nil, take: Int? = nil, clip: Int? = nil, order: [Int]? = nil, angle: Int? = nil,
+                    seconds: Double? = nil, start: Double? = nil) {
             self.op = op; self.from = from; self.to = to; self.id = id; self.pacing = pacing; self.index = index; self.note = note
             self.take = take; self.clip = clip; self.order = order; self.angle = angle
+            self.seconds = seconds; self.start = start
         }
     }
 
@@ -212,6 +216,33 @@ public enum EditAgent {
                             + " (automatic: cut to whoever is speaking\(yours > 0 ? "; \(yours) stretches chosen by the editor" : ""))")
         }
 
+        // Timeline: B-roll clips, B-roll laid over the story, cut styles, markers.
+        func wordAt(_ asset: String, _ s: Double) -> Int? {
+            guard let a = an[asset], let base = sw.start[asset], !a.words.isEmpty else { return nil }
+            return base + a.words.indices.min { abs(a.words[$0].start - s) < abs(a.words[$1].start - s) }!
+        }
+        var timeline: [String] = []
+        let brollClips = p.media.filter { p.broll.contains($0.id) }
+        if !brollClips.isEmpty {
+            timeline.append("B-ROLL CLIPS (pictures to lay over the story, not in it): " + brollClips.map {
+                "clip \(clipNo[$0.id]!) = \($0.fileName) (\(String(format: "%.1fs", $0.duration)))" }.joined(separator: "; "))
+        }
+        for (k, o) in p.overlays.enumerated() {
+            let w = wordAt(o.anchorAsset, o.anchorSource).map { "from word \($0)" } ?? "(its moment is cut out, not shown)"
+            timeline.append(String(format: "b%d: B-roll clip %d %@, %.1fs long", k + 1, clipNo[o.assetId] ?? 0, w, o.duration))
+        }
+        for st in p.cutStyles {
+            guard let w = wordAt(st.assetId, st.at) else { continue }
+            var parts: [String] = []
+            if st.dissolve > 0 { parts.append(String(format: "%.1fs dissolve", st.dissolve)) }
+            if st.audioLead > 0 { parts.append(String(format: "J-cut, sound %.1fs early", st.audioLead)) }
+            if st.audioLead < 0 { parts.append(String(format: "L-cut, sound runs %.1fs on", -st.audioLead)) }
+            timeline.append("Cut before word \(w): " + parts.joined(separator: ", "))
+        }
+        for (k, m) in p.markers.enumerated() {
+            timeline.append("m\(k + 1): marker at word \(wordAt(m.assetId, m.source) ?? -1): \(m.note)")
+        }
+
         var here = "Playhead: \(formatTime(c.playhead, fps: fps)) on the edit"
         if let loc = p.locate(c.playhead), let a = an[p.clips[loc.index].assetId] {
             let id = p.clips[loc.index].assetId, w = a.words, src = loc.source
@@ -255,6 +286,7 @@ public enum EditAgent {
         Lines said in more than one take:
         \(takes.isEmpty ? "none" : takes.joined(separator: "\n"))
         \(multicam.isEmpty ? "" : "MULTICAM:\n" + multicam.joined(separator: "\n"))
+        \(timeline.isEmpty ? "" : "TIMELINE EXTRAS:\n" + timeline.joined(separator: "\n"))
         \(here). \(sel)
 
         CONVERSATION SO FAR:
@@ -276,6 +308,13 @@ public enum EditAgent {
         - {"op":"angle","from":A,"to":B,"angle":N}: show camera angle N of the multicam while words A..B play \
         ("stay on the wide here", "cut to him when he laughs", "use cam 2 for this bit"). The sound doesn't change.
         - {"op":"auto_angle","from":A,"to":B}: hand words A..B back to the automatic angle choice.
+        - {"op":"broll","clip":N,"from":A,"to":B,"start":S}: lay B-roll clip N over words A..B (track V2; the sound \
+        stays the speaker's), starting S seconds into the B-roll clip (default 0). ("put the trampoline shot over this").
+        - {"op":"remove_broll","id":"b2"}: take a B-roll shot off.
+        - {"op":"dissolve","index":N,"seconds":0.5}: dissolve at the cut just before word N (0 = straight cut again).
+        - {"op":"audio_lead","index":N,"seconds":S}: at the cut before word N, sound leads the picture by S seconds \
+        (J-cut, "hear him before we see him") or trails it if S is negative (L-cut, "stay on her while he starts"); 0 resets.
+        - {"op":"marker","index":N,"note":"text"} / {"op":"remove_marker","id":"m2"}: a note on the timeline at word N.
 
         HOW TO DECIDE:
         - "this", "this bit", "here", "that line" mean the selection if there is one, otherwise the sentence at the playhead.
@@ -317,6 +356,10 @@ public enum EditAgent {
             case "set_order": return "set_order \(o.order ?? [])"
             case "angle": return "angle \(o.angle ?? -1) for \(o.from ?? -1)–\(o.to ?? -1)"
             case "auto_angle": return "auto_angle \(o.from ?? -1)–\(o.to ?? -1)"
+            case "broll": return "broll clip \(o.clip ?? -1) over \(o.from ?? -1)–\(o.to ?? -1)"
+            case "remove_broll", "remove_marker": return "\(o.op) \(o.id ?? "?")"
+            case "dissolve", "audio_lead": return "\(o.op) \(o.seconds ?? 0)s at \(o.index ?? -1)"
+            case "marker": return "marker at \(o.index ?? -1)"
             default: return o.op
             }
         }.joined(separator: ", ")
@@ -450,6 +493,50 @@ public enum EditAgent {
                 guard did else { rejected.append("\(o.op) \(o.angle ?? 0) for words \(r.lowerBound)–\(r.upperBound): not a multicam angle there"); continue }
                 applied.append(o.op == "angle" ? "Angle \(o.angle!) for \(quote(r)) (words \(r.lowerBound)–\(r.upperBound))"
                                                : "Automatic angles for \(quote(r)) (words \(r.lowerBound)–\(r.upperBound))")
+            case "broll":
+                guard let r = range(o), let k = o.clip, k >= 1, k <= p.media.count else {
+                    rejected.append("broll: needs a clip and words"); continue
+                }
+                let m = p.media[k - 1]
+                guard !p.storyOrder.contains(where: { $0.id == m.id }) else { rejected.append("broll: clip \(k) is in the story, not B-roll"); continue }
+                let first = sw.entries[r.lowerBound], last = sw.entries[r.upperBound]
+                guard let t0 = p.timelineTime(asset: first.assetId, source: first.word.start),
+                      let t1 = p.timelineTime(asset: last.assetId, source: max(first.word.start, last.word.end - 0.01)) else {
+                    rejected.append("broll over \(r.lowerBound)–\(r.upperBound): those words are cut"); continue
+                }
+                p.broll.insert(m.id)
+                ProjectEditor.addOverlay(&p, asset: m.id, srcIn: o.start ?? 0, length: max(0.5, t1 - t0 + 0.2),
+                                         anchorAsset: first.assetId, anchorSource: first.word.start)
+                mark(first.assetId, first.word.start)
+                applied.append(String(format: "B-roll %@ over %@ (words %d–%d, %.1fs)", m.fileName, quote(r), r.lowerBound, r.upperBound, t1 - t0 + 0.2))
+            case "remove_broll":
+                guard let id = o.id, let k = Int(id.dropFirst()), k >= 1, k <= p.overlays.count else { rejected.append("remove_broll \(o.id ?? "?"): no such shot"); continue }
+                let ov = p.overlays[k - 1]
+                ProjectEditor.removeOverlay(&p, id: ov.id)
+                mark(ov.anchorAsset, ov.anchorSource)
+                applied.append("Took off B-roll b\(k) (\(p.asset(ov.assetId)?.fileName ?? "clip"))")
+            case "dissolve", "audio_lead":
+                guard let i = o.index, i >= 0, i < n, let s = o.seconds else { rejected.append("\(o.op): needs a word and seconds"); continue }
+                let e = sw.entries[i]
+                let mid = (e.word.start + e.word.end) / 2
+                guard let ci = p.clips.firstIndex(where: { $0.assetId == e.assetId && mid >= $0.srcIn && mid < $0.srcOut }), ci > 0 else {
+                    rejected.append("\(o.op) at word \(i): no cut there"); continue
+                }
+                if o.op == "dissolve" { ProjectEditor.setCutStyle(&p, at: ci, dissolve: s) } else { ProjectEditor.setCutStyle(&p, at: ci, audioLead: s) }
+                mark(e.assetId, p.clips[ci].srcIn)
+                applied.append(o.op == "dissolve"
+                    ? (s > 0 ? String(format: "%.1fs dissolve at the cut before “%@”", s, e.word.text) : "Straight cut again before “\(e.word.text)”")
+                    : (s > 0 ? String(format: "J-cut: sound %.1fs early before “%@”", s, e.word.text)
+                             : s < 0 ? String(format: "L-cut: sound runs %.1fs on before “%@”", -s, e.word.text) : "Sound cuts with the picture again before “\(e.word.text)”"))
+            case "marker":
+                guard let i = o.index, i >= 0, i < n else { rejected.append("marker: not in the footage"); continue }
+                let e = sw.entries[i]
+                ProjectEditor.addMarker(&p, asset: e.assetId, source: e.word.start, note: o.note ?? "marker")
+                applied.append("Marker at “\(e.word.text)”: \(o.note ?? "marker")")
+            case "remove_marker":
+                guard let id = o.id, let k = Int(id.dropFirst()), k >= 1, k <= p.markers.count else { rejected.append("remove_marker \(o.id ?? "?"): no such marker"); continue }
+                p.markers.remove(at: k - 1)
+                applied.append("Removed marker m\(k)")
             case "undo":
                 undo = true
             default:

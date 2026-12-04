@@ -19,68 +19,169 @@ public enum CompositionBuilder {
     public struct Built {
         public var composition: AVMutableComposition
         public var audioMix: AVMutableAudioMix?
+        public var videoComposition: AVMutableVideoComposition?
         public var renderSize: CGSize
         public var frameDuration: CMTime
         /// The source files; must stay alive as long as the composition is played or exported.
         public var sources: [AVURLAsset]
     }
 
+    /// One piece of the timeline as it plays: its picture and sound ranges (which can reach past the cut,
+    /// for dissolves and J/L cuts) and where they sit on the timeline.
+    public struct Piece {
+        public var clip: Clip
+        public var start: Double            // timeline start of the cut-in point
+        public var dissolveIn: Double, dissolveOut: Double
+        public var leadIn: Double, leadOut: Double   // sound edges moved earlier by these (J > 0, L < 0)
+        public var videoFrom: Double { start - dissolveIn / 2 }
+        public var videoTo: Double { start + clip.duration + dissolveOut / 2 }
+        public var audioFrom: Double { start - leadIn }
+        public var audioTo: Double { start + clip.duration - leadOut }
+    }
+
+    /// Works out every cut's dissolve and sound offset, limited by the footage there is either side of the
+    /// cut and by the length of the shots, so nothing reaches outside a file or past the next cut.
+    public static func pieces(_ p: Project) -> [Piece] {
+        var out: [Piece] = []
+        var t = 0.0
+        for (i, c) in p.clips.enumerated() {
+            out.append(Piece(clip: c, start: t, dissolveIn: 0, dissolveOut: 0, leadIn: 0, leadOut: 0))
+            t += c.duration
+        }
+        for i in out.indices.dropFirst() {
+            guard let st = p.style(at: i) else { continue }
+            let a = out[i - 1].clip, b = out[i].clip
+            let room = min(a.duration, b.duration)
+            if st.dissolve > 0, let va = p.asset(a.videoAsset), let vb = p.asset(b.videoAsset) {
+                let tail = va.duration - (a.videoStart + a.duration), head = b.videoStart
+                let d = min(st.dissolve, room * 0.8, 2 * tail, 2 * head)
+                if d >= 0.04 { out[i].dissolveIn = d; out[i - 1].dissolveOut = d }
+            }
+            if st.audioLead != 0, let aa = p.asset(a.assetId) {
+                // J: b's sound starts early (needs b's source before its in-point); L: a's sound runs on.
+                let lead = st.audioLead > 0 ? min(st.audioLead, b.srcIn, a.duration - 0.1)
+                                            : -min(-st.audioLead, aa.duration - a.srcOut, b.duration - 0.1)
+                if abs(lead) >= 0.04 { out[i].leadIn = lead; out[i - 1].leadOut = lead }
+            }
+        }
+        return out
+    }
+
     public static func build(_ project: Project) async throws -> Built {
         let comp = AVMutableComposition()
-        guard let vTrack = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid),
-              let aTrack = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
-        else { throw EngineError.other("Could not create the composition") }
+        func track(_ t: AVMediaType) throws -> AVMutableCompositionTrack {
+            guard let x = comp.addMutableTrack(withMediaType: t, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+                throw EngineError.other("Could not create the composition")
+            }
+            return x
+        }
+        // Picture alternates between two tracks so a dissolve has both shots at once; B-roll goes on top.
+        let vTracks = [try track(.video), try track(.video)], oTrack = try track(.video)
+        let aTracks = [try track(.audio), try track(.audio)], oaTrack = try track(.audio)
 
-        var cache: [String: (AVAssetTrack?, AVAssetTrack?)] = [:]
+        var cache: [String: (AVAssetTrack?, AVAssetTrack?, CGAffineTransform, CGSize)] = [:]
         var sources: [AVURLAsset] = []
-        var cursor = CMTime.zero
-        var params: AVMutableAudioMixInputParameters? = AVMutableAudioMixInputParameters(track: aTrack)
-        var renderSize = CGSize(width: 1920, height: 1080)
-        var frameDuration = CMTime(value: 1001, timescale: 60000)
-        var transformSet = false
-
-        func tracks(_ asset: MediaAsset) async throws -> (AVAssetTrack?, AVAssetTrack?) {
+        func tracks(_ asset: MediaAsset) async throws -> (AVAssetTrack?, AVAssetTrack?, CGAffineTransform, CGSize) {
             if let c = cache[asset.id] { return c }
             let av = AVURLAsset(url: URL(fileURLWithPath: asset.path), options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
             let v = try await av.loadTracks(withMediaType: .video).first
             let a = try await av.loadTracks(withMediaType: .audio).first
-            cache[asset.id] = (v, a)
+            let tf = try await v?.load(.preferredTransform) ?? .identity
+            let size = try await v?.load(.naturalSize) ?? .zero
+            cache[asset.id] = (v, a, tf, size)
             sources.append(av)
-            return (v, a)
+            return (v, a, tf, size)
         }
-        for clip in project.clips {
-            guard let asset = project.asset(clip.assetId) else { continue }
-            // Multicam: picture from the chosen angle, sound from the sound angle.
-            let vAsset = project.asset(clip.videoAsset) ?? asset
-            let (_, srcA) = try await tracks(asset)
-            let (srcV, _) = try await tracks(vAsset)
-            let start = cmTime(clip.srcIn, asset)
-            let dur = cmTime(clip.srcOut, asset) - start
-            guard dur > .zero else { continue }
-            let range = CMTimeRange(start: start, duration: dur)
-            let vRange = CMTimeRange(start: cmTime(clip.videoStart, vAsset), duration: dur)
+        func ct(_ s: Double) -> CMTime { CMTime(seconds: s, preferredTimescale: 60000) }
+
+        let ps = pieces(project)
+        var renderSize = CGSize(width: 1920, height: 1080)
+        var frameDuration = CMTime(value: 1001, timescale: 60000)
+        if let first = ps.first.flatMap({ project.asset($0.clip.videoAsset) }) {
+            let (_, _, tf, size) = try await tracks(first)
+            let r = size.applying(tf)
+            renderSize = CGSize(width: abs(r.width), height: abs(r.height))
+            frameDuration = CMTime(value: CMTimeValue(first.fpsDen), timescale: CMTimeScale(first.fpsNum))
+        }
+        // Each layer: which track, its time range on the timeline and the transform that fits it to the frame.
+        struct Layer { var track: AVMutableCompositionTrack; var from: Double; var to: Double; var tf: CGAffineTransform; var fadeOut: Double; var top: Bool }
+        var layers: [Layer] = []
+        func fit(_ tf: CGAffineTransform, _ size: CGSize) -> CGAffineTransform {
+            let r = CGRect(origin: .zero, size: size).applying(tf)
+            guard r.width > 0, r.height > 0 else { return tf }
+            let k = min(renderSize.width / r.width, renderSize.height / r.height)
+            let moved = tf.concatenating(CGAffineTransform(translationX: -r.minX, y: -r.minY)).concatenating(CGAffineTransform(scaleX: k, y: k))
+            return moved.concatenating(CGAffineTransform(translationX: (renderSize.width - r.width * k) / 2, y: (renderSize.height - r.height * k) / 2))
+        }
+        var mixParams: [AVMutableAudioMixInputParameters] = aTracks.map { AVMutableAudioMixInputParameters(track: $0) }
+        let oaParams = AVMutableAudioMixInputParameters(track: oaTrack)
+        let fadeLen = fade
+
+        for (i, pc) in ps.enumerated() {
+            guard let asset = project.asset(pc.clip.assetId), let vAsset = project.asset(pc.clip.videoAsset) else { continue }
+            let (_, srcA, _, _) = try await tracks(asset)
+            let (srcV, _, tf, size) = try await tracks(vAsset)
+            let vt = vTracks[i % 2], at = aTracks[i % 2]
+            if let srcV, pc.videoTo > pc.videoFrom {
+                let s = pc.clip.videoStart - pc.dissolveIn / 2
+                try vt.insertTimeRange(CMTimeRange(start: ct(s), duration: ct(pc.videoTo - pc.videoFrom)), of: srcV, at: ct(pc.videoFrom))
+                layers.append(Layer(track: vt, from: pc.videoFrom, to: pc.videoTo, tf: fit(tf, size), fadeOut: pc.dissolveOut, top: false))
+            }
+            if let srcA, pc.audioTo > pc.audioFrom {
+                let s = pc.clip.srcIn - pc.leadIn
+                try at.insertTimeRange(CMTimeRange(start: ct(s), duration: ct(pc.audioTo - pc.audioFrom)), of: srcA, at: ct(pc.audioFrom))
+                let f = min(fadeLen, (pc.audioTo - pc.audioFrom) / 4)
+                mixParams[i % 2].setVolumeRamp(fromStartVolume: 0, toEndVolume: 1, timeRange: CMTimeRange(start: ct(pc.audioFrom), duration: ct(f)))
+                mixParams[i % 2].setVolumeRamp(fromStartVolume: 1, toEndVolume: 0, timeRange: CMTimeRange(start: ct(pc.audioTo - f), duration: ct(f)))
+            }
+        }
+        let total = ps.last.map { $0.start + $0.clip.duration } ?? 0
+        for (o, start) in project.placedOverlays {
+            guard let m = project.asset(o.assetId) else { continue }
+            let (srcV, srcA, tf, size) = try await tracks(m)
+            let len = min(o.duration, total - start)
+            guard len > 0.04 else { continue }
             if let srcV {
-                try vTrack.insertTimeRange(vRange, of: srcV, at: cursor)
-                if !transformSet {
-                    vTrack.preferredTransform = try await srcV.load(.preferredTransform)
-                    renderSize = CGSize(width: asset.width, height: asset.height)
-                    frameDuration = CMTime(value: CMTimeValue(asset.fpsDen), timescale: CMTimeScale(asset.fpsNum))
-                    transformSet = true
-                }
+                try? oTrack.insertTimeRange(CMTimeRange(start: ct(o.srcIn), duration: ct(len)), of: srcV, at: ct(start))
+                layers.append(Layer(track: oTrack, from: start, to: start + len, tf: fit(tf, size), fadeOut: 0, top: true))
             }
-            if let srcA {
-                try aTrack.insertTimeRange(range, of: srcA, at: cursor)
-                let f = CMTime(seconds: min(fade, dur.seconds / 4), preferredTimescale: 48000)
-                params?.setVolumeRamp(fromStartVolume: 0, toEndVolume: 1, timeRange: CMTimeRange(start: cursor, duration: f))
-                params?.setVolumeRamp(fromStartVolume: 1, toEndVolume: 0, timeRange: CMTimeRange(start: cursor + dur - f, duration: f))
-            } else {
-                params = params ?? AVMutableAudioMixInputParameters(track: aTrack)
+            if let srcA, o.volume > 0 {
+                try? oaTrack.insertTimeRange(CMTimeRange(start: ct(o.srcIn), duration: ct(len)), of: srcA, at: ct(start))
+                oaParams.setVolume(o.volume, at: ct(start))
             }
-            cursor = cursor + dur
         }
+        // Instructions: split the timeline at every layer edge; in each stretch, B-roll on top, then the
+        // outgoing shot of a dissolve (fading out), then the incoming one.
+        var edges = Set([0.0, total])
+        for l in layers { edges.insert(max(0, l.from)); edges.insert(min(total, l.to)) }
+        let cuts = edges.filter { $0 >= 0 && $0 <= total }.sorted()
+        var instructions: [AVMutableVideoCompositionInstruction] = []
+        for (a, b) in zip(cuts, cuts.dropFirst()) where b - a > 1e-4 {
+            let mid = (a + b) / 2
+            let here = layers.filter { $0.from <= mid && $0.to > mid }
+                .sorted { x, y in x.top != y.top ? x.top : x.from < y.from }   // top first, then the earlier (outgoing) shot
+            let ins = AVMutableVideoCompositionInstruction()
+            ins.timeRange = CMTimeRange(start: ct(a), end: ct(b))
+            ins.layerInstructions = here.map { l in
+                let li = AVMutableVideoCompositionLayerInstruction(assetTrack: l.track)
+                li.setTransform(l.tf, at: ct(a))
+                if !l.top, l.fadeOut > 0, here.filter({ !$0.top }).count > 1, l.to - l.fadeOut <= a + 1e-6 {
+                    let s0 = l.to - l.fadeOut
+                    let o0 = Float(1 - (a - s0) / l.fadeOut), o1 = Float(1 - (b - s0) / l.fadeOut)
+                    li.setOpacityRamp(fromStartOpacity: max(0, o0), toEndOpacity: max(0, o1), timeRange: ins.timeRange)
+                }
+                return li
+            }
+            instructions.append(ins)
+        }
+        let vc = AVMutableVideoComposition()
+        vc.renderSize = renderSize
+        vc.frameDuration = frameDuration
+        vc.instructions = instructions
         let mix = AVMutableAudioMix()
-        if let params { mix.inputParameters = [params] }
-        return Built(composition: comp, audioMix: mix, renderSize: renderSize, frameDuration: frameDuration, sources: sources)
+        mix.inputParameters = mixParams + [oaParams]
+        return Built(composition: comp, audioMix: mix, videoComposition: instructions.isEmpty ? nil : vc,
+                     renderSize: renderSize, frameDuration: frameDuration, sources: sources)
     }
 }
 
@@ -112,6 +213,7 @@ public enum Exporter {
             throw EngineError.other("This Mac can't export with \(preset.label)")
         }
         session.audioMix = built.audioMix
+        session.videoComposition = built.videoComposition
         session.outputURL = url
         session.outputFileType = .mov
         session.shouldOptimizeForNetworkUse = false
@@ -141,43 +243,78 @@ public enum Exporter {
         func rt(_ frames: Double, _ rate: Double) -> [String: Any] {
             ["OTIO_SCHEMA": "RationalTime.1", "rate": rate, "value": frames]
         }
-        func clips(kind: String) -> [[String: Any]] {
-            project.clips.enumerated().compactMap { (i, c) -> [String: Any]? in
-                // Multicam: the video track takes the chosen angle; the audio track the sound angle.
-                guard let a = project.asset(kind == "Video" ? c.videoAsset : c.assetId) else { return nil }
-                let rate = a.fps
-                let tc0 = Double(a.startTimecodeFrames ?? 0)
-                let inF = ((kind == "Video" ? c.videoStart : c.srcIn) / a.frameDuration).rounded() + tc0
-                let durF = (c.duration / a.frameDuration).rounded()
-                let availF = (a.duration / a.frameDuration).rounded()
-                return [
-                    "OTIO_SCHEMA": "Clip.2",
-                    "name": "\(a.fileName) \(i + 1)",
-                    "source_range": ["OTIO_SCHEMA": "TimeRange.1", "start_time": rt(inF, rate), "duration": rt(durF, rate)],
-                    "media_references": [
-                        "DEFAULT_MEDIA": [
-                            "OTIO_SCHEMA": "ExternalReference.1",
-                            "target_url": URL(fileURLWithPath: a.path).absoluteString,
-                            "available_range": ["OTIO_SCHEMA": "TimeRange.1", "start_time": rt(tc0, rate), "duration": rt(availF, rate)],
-                            "metadata": [:] as [String: Any],
-                        ] as [String: Any],
-                    ],
-                    "active_media_reference_key": "DEFAULT_MEDIA",
-                    "effects": [] as [Any], "markers": [] as [Any], "enabled": true,
-                    "metadata": ["bang_on_editor": ["clip_id": c.id]],
-                ]
+        func clipItem(_ a: MediaAsset, name: String, from: Double, length: Double, id: String) -> [String: Any] {
+            let rate = a.fps, tc0 = Double(a.startTimecodeFrames ?? 0)
+            return [
+                "OTIO_SCHEMA": "Clip.2",
+                "name": name,
+                "source_range": ["OTIO_SCHEMA": "TimeRange.1", "start_time": rt((from / a.frameDuration).rounded() + tc0, rate),
+                                 "duration": rt((length / a.frameDuration).rounded(), rate)],
+                "media_references": [
+                    "DEFAULT_MEDIA": [
+                        "OTIO_SCHEMA": "ExternalReference.1",
+                        "target_url": URL(fileURLWithPath: a.path).absoluteString,
+                        "available_range": ["OTIO_SCHEMA": "TimeRange.1", "start_time": rt(tc0, rate), "duration": rt((a.duration / a.frameDuration).rounded(), rate)],
+                        "metadata": [:] as [String: Any],
+                    ] as [String: Any],
+                ],
+                "active_media_reference_key": "DEFAULT_MEDIA",
+                "effects": [] as [Any], "markers": [] as [Any], "enabled": true,
+                "metadata": ["bang_on_editor": ["clip_id": id]],
+            ]
+        }
+        let ps = CompositionBuilder.pieces(project)
+        let rate0 = project.asset(project.clips.first?.assetId ?? "")?.fps ?? 25
+        func gap(_ s: Double) -> [String: Any] {
+            ["OTIO_SCHEMA": "Gap.1", "name": "", "source_range": ["OTIO_SCHEMA": "TimeRange.1", "start_time": rt(0, rate0),
+             "duration": rt((s * rate0).rounded(), rate0)], "effects": [] as [Any], "markers": [] as [Any], "enabled": true, "metadata": [:] as [String: Any]]
+        }
+        // V1: pictures cut at the edit points, with a dissolve where one was asked for (it uses the footage
+        // either side of the cut, as in Resolve and Premiere).
+        var v1: [[String: Any]] = []
+        for (i, pc) in ps.enumerated() {
+            guard let a = project.asset(pc.clip.videoAsset) else { continue }
+            if pc.dissolveIn > 0 {
+                let half = rt((pc.dissolveIn / 2 / a.frameDuration).rounded(), a.fps)
+                v1.append(["OTIO_SCHEMA": "Transition.1", "name": "Cross Dissolve", "transition_type": "SMPTE_Dissolve",
+                           "in_offset": half, "out_offset": half, "metadata": [:] as [String: Any]])
+            }
+            v1.append(clipItem(a, name: "\(a.fileName) \(i + 1)", from: pc.clip.videoStart, length: pc.clip.duration, id: pc.clip.id))
+        }
+        // A1: sound edges moved for J and L cuts.
+        let a1: [[String: Any]] = ps.enumerated().compactMap { i, pc in
+            project.asset(pc.clip.assetId).map { clipItem($0, name: "\($0.fileName) \(i + 1)", from: pc.clip.srcIn - pc.leadIn,
+                                                           length: pc.audioTo - pc.audioFrom, id: pc.clip.id) }
+        }
+        // V2: B-roll, with gaps between.
+        var v2: [[String: Any]] = [], t = 0.0
+        for (o, start) in project.placedOverlays.sorted(by: { $0.start < $1.start }) {
+            guard let a = project.asset(o.assetId), start >= t else { continue }
+            if start > t { v2.append(gap(start - t)) }
+            let len = min(o.duration, project.duration - start)
+            v2.append(clipItem(a, name: a.fileName, from: o.srcIn, length: len, id: o.id))
+            t = start + len
+        }
+        // Markers on V1, at their place in the edit.
+        let markers: [[String: Any]] = project.markers.compactMap { m in
+            project.timelineTime(asset: m.assetId, source: m.source).map { at in
+                ["OTIO_SCHEMA": "Marker.2", "name": m.note, "color": "RED", "comment": m.note, "metadata": [:] as [String: Any],
+                 "marked_range": ["OTIO_SCHEMA": "TimeRange.1", "start_time": rt((at * rate0).rounded(), rate0), "duration": rt(0, rate0)]]
             }
         }
-        func track(_ name: String, _ kind: String) -> [String: Any] {
-            ["OTIO_SCHEMA": "Track.1", "name": name, "kind": kind, "children": clips(kind: kind),
-             "effects": [] as [Any], "markers": [] as [Any], "enabled": true, "metadata": [:] as [String: Any], "source_range": NSNull()]
+        func track(_ name: String, _ kind: String, _ children: [[String: Any]], markers: [[String: Any]] = []) -> [String: Any] {
+            ["OTIO_SCHEMA": "Track.1", "name": name, "kind": kind, "children": children,
+             "effects": [] as [Any], "markers": markers, "enabled": true, "metadata": [:] as [String: Any], "source_range": NSNull()]
         }
+        var tracks = [track("V1", "Video", v1, markers: markers)]
+        if !v2.isEmpty { tracks.append(track("V2", "Video", v2)) }
+        tracks.append(track("A1", "Audio", a1))
         let timeline: [String: Any] = [
             "OTIO_SCHEMA": "Timeline.1",
             "name": project.name,
             "global_start_time": NSNull(),
             "metadata": [:] as [String: Any],
-            "tracks": ["OTIO_SCHEMA": "Stack.1", "name": "tracks", "children": [track("V1", "Video"), track("A1", "Audio")],
+            "tracks": ["OTIO_SCHEMA": "Stack.1", "name": "tracks", "children": tracks,
                        "effects": [] as [Any], "markers": [] as [Any], "enabled": true, "metadata": [:] as [String: Any], "source_range": NSNull()],
         ]
         let data = try JSONSerialization.data(withJSONObject: timeline, options: [.prettyPrinted, .sortedKeys])

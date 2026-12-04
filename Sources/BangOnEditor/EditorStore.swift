@@ -16,6 +16,7 @@ final class EditorStore: ObservableObject {
     @Published var currentTime: Double = 0
     @Published var isPlaying = false
     @Published var selectedClipID: String?
+    @Published var selectedOverlayID: String?
     @Published var selectedWords: ClosedRange<Int>?
     @Published var zoom: Double = 40          // timeline pixels per second
     @Published var exportProgress: Float?
@@ -242,6 +243,7 @@ final class EditorStore: ObservableObject {
             built = b
             let item = AVPlayerItem(asset: b.composition)
             item.audioMix = b.audioMix
+            item.videoComposition = b.videoComposition
             player.replaceCurrentItem(with: item)
             seek(min(t, max(0, p.duration - frame)))
             // The layer reports the new frame and clears the held one; this is only a backstop.
@@ -342,6 +344,86 @@ final class EditorStore: ObservableObject {
     }
 
     func restore(_ r: RemovedRange) { restoreSource(asset: r.assetId, r.span, message: "Restored “\(r.reason.label)”") }
+
+    // MARK: - Timeline: B-roll, cut styles, markers
+
+    /// Imports clips as B-roll and lays each over the story from the playhead (up to 5 s each, one after another).
+    func addBroll(_ urls: [URL]) {
+        guard project != nil else { return }
+        Task {
+            var t = currentTime
+            var added: [String] = []
+            for u in urls where !u.lastPathComponent.hasPrefix("._") {
+                guard let m = try? await MediaProbe.probe(path: u.path), var p = project else { continue }
+                checkpoint()
+                if !p.media.contains(where: { $0.id == m.id }) { p.media.append(m) }
+                p.broll.insert(m.id)
+                if let loc = p.locate(t) {
+                    let c = p.clips[loc.index]
+                    let len = min(m.duration, 5, max(0.5, p.duration - t))
+                    if let id = ProjectEditor.addOverlay(&p, asset: m.id, srcIn: 0, length: len, anchorAsset: c.assetId, anchorSource: loc.source) {
+                        selectedOverlayID = id
+                    }
+                    t += len
+                }
+                project = p
+                added.append(m.fileName)
+            }
+            afterEdit(added.isEmpty ? "Couldn't read those files." : "B-roll laid on V2: \(added.joined(separator: ", ")). Drag to move, ⌫ to remove.")
+        }
+    }
+
+    func chooseBroll() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.movie, .mpeg4Movie, .quickTimeMovie]
+        panel.allowsMultipleSelection = true
+        panel.message = "Choose B-roll to lay over the story at the playhead"
+        if panel.runModal() == .OK { addBroll(panel.urls) }
+    }
+
+    /// Moves a B-roll shot so it starts at timeline time `t` (it stays pinned to the footage there).
+    func moveOverlay(_ id: String, to t: Double) {
+        guard let p = project, let loc = p.locate(max(0, min(p.duration - 0.05, t))) else { return }
+        let c = p.clips[loc.index]
+        change("Moved B-roll. ⌘Z to undo.") { q, _ in ProjectEditor.moveOverlay(&q, id: id, anchorAsset: c.assetId, anchorSource: loc.source) }
+    }
+
+    func removeSelectedOverlay() {
+        guard let id = selectedOverlayID else { return }
+        selectedOverlayID = nil
+        change("Removed B-roll. ⌘Z to undo.") { q, _ in ProjectEditor.removeOverlay(&q, id: id) }
+    }
+
+    /// The cut nearest the playhead (index of the clip that starts there).
+    var nearestCut: Int? {
+        guard let p = project, p.clips.count > 1 else { return nil }
+        var t = 0.0, best: (Int, Double)?
+        for (i, c) in p.clips.enumerated() {
+            if i > 0, best == nil || abs(t - currentTime) < best!.1 { best = (i, abs(t - currentTime)) }
+            t += c.duration
+        }
+        return best?.0
+    }
+
+    func toggleDissolve() {
+        guard let i = nearestCut, let p = project else { return }
+        let on = (p.style(at: i)?.dissolve ?? 0) > 0
+        change(on ? "Straight cut again." : "Dissolve (0.5 s) at the nearest cut. ⌘Z to undo.") { q, _ in ProjectEditor.setCutStyle(&q, at: i, dissolve: on ? 0 : 0.5) }
+    }
+
+    /// Moves the sound of the nearest cut earlier (J-cut, positive) or later (L-cut, negative), in 0.25 s steps.
+    func nudgeSound(_ delta: Double) {
+        guard let i = nearestCut, let p = project else { return }
+        let lead = ((p.style(at: i)?.audioLead ?? 0) + delta)
+        let msg = abs(lead) < 0.01 ? "Sound cuts with the picture." : lead > 0 ? String(format: "J-cut: sound %.2f s early.", lead) : String(format: "L-cut: sound runs %.2f s on.", -lead)
+        change(msg + " ⌘Z to undo.") { q, _ in ProjectEditor.setCutStyle(&q, at: i, audioLead: abs(lead) < 0.01 ? 0 : lead) }
+    }
+
+    func addMarkerHere() {
+        guard let p = project, let loc = p.locate(currentTime) else { return }
+        let c = p.clips[loc.index]
+        change("Marker added. ⌘Z to undo.") { q, _ in ProjectEditor.addMarker(&q, asset: c.assetId, source: loc.source, note: "Marker \(q.markers.count + 1)") }
+    }
 
     func deleteSelectedClip() {
         guard let id = selectedClipID, let c = clips.first(where: { $0.id == id }) else { return }
@@ -766,7 +848,8 @@ final class EditorStore: ObservableObject {
             case 126: jumpToEdit(-1); return nil                                // ↑
             case 125: jumpToEdit(1); return nil                                 // ↓
             case 51, 117:                                                       // delete
-                if selectedWords != nil { removeSelectedWords() } else { deleteSelectedClip() }
+                if selectedOverlayID != nil { removeSelectedOverlay() }
+                else if selectedWords != nil { removeSelectedWords() } else { deleteSelectedClip() }
                 return nil
             default: break
             }
@@ -778,6 +861,7 @@ final class EditorStore: ObservableObject {
             case let c? where c.count == 1 && "123456789".contains(c) && shotHere != nil:   // multicam: angle N for this shot
                 switchAngle(Int(c)!); return nil
             case "0" where shotHere != nil: automaticAngleHere(); return nil
+            case "m": addMarkerHere(); return nil
             case "=", "+": zoom = min(800, zoom * 1.5); return nil
             case "-": zoom = max(4, zoom / 1.5); return nil
             default: return e
