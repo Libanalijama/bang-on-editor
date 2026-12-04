@@ -35,7 +35,9 @@ public final class Analyzer {
         return d
     }
 
-    public func analyze(path: String, pacing: Pacing, reuseCache: Bool = true) async throws -> Output {
+    /// `transcribe: false` only measures the sound (enough to sync an extra camera angle); a later call
+    /// with `transcribe: true` adds the transcript, reusing the measured audio.
+    public func analyze(path: String, pacing: Pacing, reuseCache: Bool = true, transcribe: Bool = true) async throws -> Output {
         var timings: [String: Double] = [:]
         func timed<T>(_ key: String, _ f: () throws -> T) rethrows -> T {
             let t0 = Date(); defer { timings[key] = Date().timeIntervalSince(t0) }; return try f()
@@ -50,27 +52,43 @@ public final class Analyzer {
         let flubPath = (dir as NSString).appendingPathComponent("flubs.json")
 
         var analysis: MediaAnalysis
+        let wav = (dir as NSString).appendingPathComponent("audio16k.wav")
         if reuseCache, let d = FileManager.default.contents(atPath: analysisPath),
-           let cached = try? JSONDecoder().decode(MediaAnalysis.self, from: d) {
+           let cached = try? JSONDecoder().decode(MediaAnalysis.self, from: d),
+           cached.transcribed != false || !transcribe {
             analysis = cached
+        } else if reuseCache, let d = FileManager.default.contents(atPath: analysisPath),
+                  var cached = try? JSONDecoder().decode(MediaAnalysis.self, from: d), FileManager.default.fileExists(atPath: wav) {
+            // Sound already measured; add the transcript.
+            progress?(.transcribing)
+            let raw = try timed("transcribe") { try Transcriber.transcribe(wav: wav, workDir: dir) }
+            cached.words = Transcriber.align(raw, to: cached.speech)
+            cached.transcribed = true
+            analysis = cached
+            try JSONEncoder().encode(analysis).write(to: URL(fileURLWithPath: analysisPath))
         } else {
             progress?(.audio)
-            let wav = (dir as NSString).appendingPathComponent("audio16k.wav")
             try timed("extractAudio") { try AudioAnalysis.extractWav(from: path, to: wav) }
             let samples = try AudioAnalysis.readWav(wav)
             let a = timed("envelope") { AudioAnalysis.analyze(samples: samples) }
-            progress?(.transcribing)
-            let raw = try timed("transcribe") { try Transcriber.transcribe(wav: wav, workDir: dir) }
-            let aligned = Transcriber.align(raw, to: a.speech)
+            var aligned: [Word] = []
+            if transcribe {
+                progress?(.transcribing)
+                let raw = try timed("transcribe") { try Transcriber.transcribe(wav: wav, workDir: dir) }
+                aligned = Transcriber.align(raw, to: a.speech)
+            }
             analysis = MediaAnalysis(assetId: asset.id, envelope: a.envelope, hop: AudioAnalysis.hop,
                                      noiseFloorDb: a.noiseFloorDb, speechLevelDb: a.speechLevelDb,
-                                     thresholdDb: a.thresholdDb, speech: a.speech, words: aligned)
+                                     thresholdDb: a.thresholdDb, speech: a.speech, words: aligned,
+                                     transcribed: transcribe ? nil : false)
             try JSONEncoder().encode(analysis).write(to: URL(fileURLWithPath: analysisPath))
         }
 
         var report: FlubDetector.Report
         struct CachedFlubs: Codable { var findings: [FlubDetector.Finding]; var provider: String?; var aiError: String? }
-        if reuseCache, let d = FileManager.default.contents(atPath: flubPath),
+        if analysis.transcribed == false {
+            report = FlubDetector.Report(findings: [], provider: nil, aiError: nil)
+        } else if reuseCache, let d = FileManager.default.contents(atPath: flubPath),
            let c = try? JSONDecoder().decode(CachedFlubs.self, from: d), c.provider != nil || !useAI {
             report = FlubDetector.Report(findings: c.findings, provider: c.provider, aiError: c.aiError)
         } else {
@@ -86,6 +104,19 @@ public final class Analyzer {
         let plan = timed("plan") { CutPlanner.plan(asset: asset, analysis: analysis, findings: report.findings, pacing: pacing) }
         progress?(.done)
         return Output(asset: asset, analysis: analysis, flubs: report, plan: plan, timings: timings)
+    }
+
+    /// The measured 16 kHz sound of a clip (for sample-accurate sync).
+    public func samples(_ asset: MediaAsset) -> [Float]? {
+        try? AudioAnalysis.readWav((cacheDir(asset) as NSString).appendingPathComponent("audio16k.wav"))
+    }
+
+    public func faces(_ asset: MediaAsset, progress: ((Double) -> Void)? = nil) throws -> FaceActivity.Track {
+        let dir = cacheDir(asset)
+        if let t = FaceActivity.load(dir) { return t }
+        let t = try FaceActivity.measure(path: asset.path, duration: asset.duration, progress: progress)
+        FaceActivity.save(t, dir)
+        return t
     }
 
     public func loadAnalysis(_ asset: MediaAsset) -> MediaAnalysis? {
@@ -116,7 +147,11 @@ public enum EditCheck {
     }
 
     public static func check(clips: [Clip], analysis: MediaAnalysis, duration: Double) -> Report {
-        let kept = clips.map { TimeSpan($0.srcIn, $0.srcOut) }.sorted { $0.start < $1.start }
+        // Pieces that continue straight on in the sound (a multicam angle change) are one stretch, not a cut.
+        var kept: [TimeSpan] = []
+        for k in clips.map({ TimeSpan($0.srcIn, $0.srcOut) }).sorted(by: { $0.start < $1.start }) {
+            if let last = kept.last, abs(k.start - last.end) < 1e-6 { kept[kept.count - 1].end = k.end } else { kept.append(k) }
+        }
         var loud: [(Double, Float)] = []
         // Look at the audio just inside each edit point (one 10 ms frame either side).
         for k in kept {

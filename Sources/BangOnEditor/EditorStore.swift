@@ -107,28 +107,68 @@ final class EditorStore: ObservableObject {
             let analyzer = Analyzer(projectDir: dir)
             let started = Date()
             var failed: [String] = []
+            // 1. Measure every new clip's sound (quick).
+            var fresh: [String] = []
             for (k, url) in urls.enumerated() {
                 let label = urls.count > 1 ? "Clip \(k + 1) of \(urls.count) (\(url.lastPathComponent)): " : ""
                 analyzer.progress = { stage in Task { @MainActor in self.status = label + stage.rawValue + "…" } }
                 do {
-                    let out = try await analyzer.analyze(path: url.path, pacing: pacing)
+                    let out = try await analyzer.analyze(path: url.path, pacing: pacing, transcribe: false)
                     var p = self.project ?? Project(name: name, media: [], clips: [], removed: [], pacing: pacing)
                     if !p.media.contains(where: { $0.id == out.asset.id }) { p.media.append(out.asset) }
-                    p.findings[out.asset.id] = out.flubs.findings
+                    self.analyses[out.asset.id] = out.analysis
+                    self.project = p
+                    fresh.append(out.asset.id)
+                } catch {
+                    failed.append("\(url.lastPathComponent): \(error.localizedDescription)")
+                }
+            }
+            // 2. Cameras that filmed the same moment become one multicam (synced by their sound).
+            if var p = self.project, p.media.count > 1 {
+                self.status = "Syncing cameras by their sound…"
+                let media = p.media, an = self.analyses
+                let found = await Task.detached { Multicam.findGroups(media, an, wav: { analyzer.samples($0) }) }.value
+                p.multicam = Multicam.merge(found, into: p.multicam)
+                self.project = p
+            }
+            // 3. Transcribe what the edit is cut from (not the extra angles); each clip joins the edit when done.
+            let todo = (self.project?.media ?? []).filter { m in
+                self.project?.group(of: m.id).map { $0.audio == m.id } ?? true
+            }.filter { self.analyses[$0.id]?.transcribed == false || fresh.contains($0.id) }
+            for (k, m) in todo.enumerated() {
+                let label = todo.count > 1 ? "Clip \(k + 1) of \(todo.count) (\(m.fileName)): " : ""
+                analyzer.progress = { stage in Task { @MainActor in self.status = label + stage.rawValue + "…" } }
+                do {
+                    let out = try await analyzer.analyze(path: m.path, pacing: pacing, transcribe: true)
+                    guard var p = self.project else { break }
+                    p.findings[m.id] = out.flubs.findings
                     p.aiProvider = out.flubs.provider ?? p.aiProvider
                     p.aiError = out.flubs.aiError
-                    self.analyses[out.asset.id] = out.analysis
+                    self.analyses[m.id] = out.analysis
                     p.order = ProjectEditor.defaultOrder(p.media)
                     let wasOut = p.excluded
                     p.excluded = Set(MediaCheck.mismatched(p.media, order: p.order).map(\.id))
-                        .union(wasOut.filter { id in p.media.contains { $0.id == id } && id != out.asset.id })
+                        .union(wasOut.filter { id in p.media.contains { $0.id == id } && id != m.id })
                     ProjectEditor.matchTakes(&p, self.analyses)
                     self.project = p
                     self.save()
                     await self.rebuildPlayer(keepTime: self.currentTime)
                 } catch {
-                    failed.append("\(url.lastPathComponent): \(error.localizedDescription)")
+                    failed.append("\(m.fileName): \(error.localizedDescription)")
                 }
+            }
+            // 4. Multicam: read the faces in each angle and cut to whoever is speaking.
+            if var p = self.project, !p.multicam.isEmpty {
+                let an = self.analyses
+                p = await Task.detached {
+                    var q = p
+                    Multicam.prepare(&q, an, analyzer: analyzer) { msg in Task { @MainActor in self.status = msg + "…" } }
+                    return q
+                }.value
+                ProjectEditor.replan(&p, an)
+                self.project = p
+                self.save()
+                await self.rebuildPlayer(keepTime: self.currentTime)
             }
             self.busy = false
             guard let p = self.project else {
@@ -139,6 +179,7 @@ final class EditorStore: ObservableObject {
                              p.storyOrder.count, p.storyOrder.count == 1 ? "" : "s", Date().timeIntervalSince(started))
             if !p.takeGroups.isEmpty { msg += " \(p.takeGroups.count) line\(p.takeGroups.count == 1 ? "" : "s") had more than one take." }
             if !p.excluded.isEmpty { msg += " \(p.excluded.count) clip\(p.excluded.count == 1 ? "" : "s") left out (see Clips)." }
+            for g in p.multicam { msg += " Multicam: \(g.angles.count) cameras synced, \(Set(p.clips.compactMap(\.video)).count + 1) angles used." }
             self.status = msg + " " + self.aiSummary
             if !failed.isEmpty { self.errorMessage = "Couldn't import:\n" + failed.joined(separator: "\n") }
         }
@@ -400,6 +441,55 @@ final class EditorStore: ObservableObject {
         change("Moved \(p.asset(assetId)?.fileName ?? "clip")") { ProjectEditor.setOrder(&$0, $1, ids) }
     }
 
+    // Multicam.
+    /// The piece of the edit under the playhead and its multicam group, if it has one.
+    var shotHere: (clip: Clip, group: MulticamGroup)? {
+        guard let p = project, let loc = p.locate(currentTime) else { return nil }
+        let c = p.clips[loc.index]
+        guard let g = p.multicam.first(where: { $0.audio == c.assetId }) else { return nil }
+        return (c, g)
+    }
+
+    /// Shows angle `n` (1-based) for the shot under the playhead. The sound doesn't change.
+    func switchAngle(_ n: Int) {
+        guard let (c, g) = shotHere, n >= 1, n <= g.angles.count else { return }
+        let id = g.angles[n - 1].assetId
+        guard c.videoAsset != id else { return }
+        let t = currentTime
+        change("Angle \(n) for this shot. ⌘Z to undo.") { ProjectEditor.setAngle(&$0, $1, asset: c.assetId, TimeSpan(c.srcIn, c.srcOut), angle: id) }
+        seek(t)
+    }
+
+    /// Hands the shot under the playhead back to the automatic angle choice.
+    func automaticAngleHere() {
+        guard let (c, _) = shotHere else { return }
+        let t = currentTime
+        change("Automatic angle for this shot. ⌘Z to undo.") { ProjectEditor.setAngle(&$0, $1, asset: c.assetId, TimeSpan(c.srcIn, c.srcOut), angle: nil) }
+        seek(t)
+    }
+
+    /// Syncs the cameras again and redoes the automatic angle choice (your angle picks are kept).
+    func resyncCameras() {
+        guard let p0 = project, let dir = projectDir else { return }
+        busy = true
+        status = "Syncing cameras by their sound…"
+        let an = analyses
+        Task {
+            let analyzer = Analyzer(projectDir: dir)
+            var p = await Task.detached { () -> Project in
+                var q = p0
+                q.multicam = Multicam.merge(Multicam.findGroups(q.media, an, wav: { analyzer.samples($0) }), into: q.multicam)
+                Multicam.prepare(&q, an, analyzer: analyzer) { msg in Task { @MainActor in self.status = msg + "…" } }
+                return q
+            }.value
+            checkpoint()
+            ProjectEditor.replan(&p, an)
+            project = p
+            busy = false
+            afterEdit(p.multicam.isEmpty ? "No cameras recorded the same moment." : "Cameras synced again; your angle picks are kept. ⌘Z to undo.")
+        }
+    }
+
     func rematchTakes() {
         change("Takes matched again (your picks kept)") { ProjectEditor.matchTakes(&$0, $1) }
     }
@@ -599,6 +689,13 @@ final class EditorStore: ObservableObject {
         if url.pathExtension.lowercased() == "json" { openProject(at: url.path) } else { importClip(url) }
     }
 
+    /// Several clips opened together make one new project (a project file opens as itself).
+    func open(_ urls: [URL]) {
+        let clips = urls.filter { $0.pathExtension.lowercased() != "json" && !$0.lastPathComponent.hasPrefix("._") }
+        for u in urls where u.pathExtension.lowercased() == "json" { open(u) }
+        if clips.count == 1 { importClip(clips[0]) } else if clips.count > 1 { importClips(clips) }
+    }
+
     func chooseImport() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.movie, .mpeg4Movie, .quickTimeMovie]
@@ -651,6 +748,9 @@ final class EditorStore: ObservableObject {
             case "k": shuttle(0); return nil
             case "l": shuttle(1); return nil
             case "s", "b": splitAtPlayhead(); return nil
+            case let c? where c.count == 1 && "123456789".contains(c) && shotHere != nil:   // multicam: angle N for this shot
+                switchAngle(Int(c)!); return nil
+            case "0" where shotHere != nil: automaticAngleHere(); return nil
             case "=", "+": zoom = min(800, zoom * 1.5); return nil
             case "-": zoom = max(4, zoom / 1.5); return nil
             default: return e

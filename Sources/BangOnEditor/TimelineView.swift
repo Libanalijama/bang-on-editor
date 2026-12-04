@@ -69,14 +69,20 @@ struct TimelineView: View {
             let selected = c.id == store.selectedClipID
             let vRect = CGRect(x: x0, y: vY, width: max(1, x1 - x0 - 1), height: Self.video)
             let aRect = CGRect(x: x0, y: aY, width: max(1, x1 - x0 - 1), height: Self.audio)
-            let vColor = selected ? Color(red: 0.36, green: 0.55, blue: 0.98) : Color(red: 0.22, green: 0.36, blue: 0.72)
+            // Multicam: each camera has its own colour.
+            let angleNo = store.project?.group(of: c.assetId)?.number(c.videoAsset)
+            let palette: [(Double, Double, Double)] = [(0.22, 0.36, 0.72), (0.52, 0.30, 0.70), (0.13, 0.52, 0.56), (0.66, 0.40, 0.18)]
+            let base = palette[((angleNo ?? 1) - 1) % palette.count]
+            let vColor = selected ? Color(red: min(1, base.0 + 0.14), green: min(1, base.1 + 0.19), blue: min(1, base.2 + 0.26))
+                                  : Color(red: base.0, green: base.1, blue: base.2)
             ctx.fill(Path(roundedRect: vRect, cornerRadius: 4), with: .color(vColor))
             ctx.fill(Path(roundedRect: aRect, cornerRadius: 4), with: .color(selected ? Color(red: 0.22, green: 0.62, blue: 0.42) : Color(red: 0.13, green: 0.42, blue: 0.29)))
 
             // Clip label: first words of what's said in it.
             if vRect.width > 40, let a = analysis {
                 let words = a.words.filter { let m = ($0.start + $0.end) / 2; return m >= c.srcIn && m < c.srcOut }.prefix(8)
-                let label = words.isEmpty ? "Clip \(i + 1)" : words.map(\.text).joined(separator: " ")
+                let said = words.isEmpty ? "Clip \(i + 1)" : words.map(\.text).joined(separator: " ")
+                let label = angleNo.map { "Cam \($0) · " + said } ?? said
                 var inner = ctx
                 inner.clip(to: Path(vRect.insetBy(dx: 5, dy: 0)))
                 inner.draw(Text(label).font(.system(size: 11, weight: .medium)).foregroundColor(.white),
@@ -107,6 +113,10 @@ struct TimelineView: View {
             if i > 0 && clips[i - 1].assetId != c.assetId {
                 ctx.stroke(Path { $0.move(to: CGPoint(x: x0, y: vY - 4)); $0.addLine(to: CGPoint(x: x0, y: aY + Self.audio)) },
                            with: .color(.orange), lineWidth: 2.5)
+            } else if i > 0 && abs(clips[i - 1].srcOut - c.srcIn) < 1e-6 {
+                // Camera change only: the sound runs straight on, so mark the picture row alone.
+                ctx.stroke(Path { $0.move(to: CGPoint(x: x0, y: vY)); $0.addLine(to: CGPoint(x: x0, y: vY + Self.video)) },
+                           with: .color(.white.opacity(0.9)), lineWidth: 1.5)
             } else if i > 0 {
                 ctx.stroke(Path { $0.move(to: CGPoint(x: x0, y: vY)); $0.addLine(to: CGPoint(x: x0, y: aY + Self.audio)) },
                            with: .color(.yellow.opacity(0.8)), lineWidth: 1)

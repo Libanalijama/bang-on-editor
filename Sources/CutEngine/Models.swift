@@ -47,6 +47,8 @@ public struct MediaAnalysis: Codable {
     /// Spans the audio says are speech (or any sound above the threshold).
     public var speech: [TimeSpan]
     public var words: [Word]
+    /// False when only the sound was measured (an extra multicam angle); nil in older files means true.
+    public var transcribed: Bool?
 }
 
 public enum CutReason: String, Codable, CaseIterable {
@@ -93,11 +95,56 @@ public struct Clip: Codable, Identifiable, Equatable {
     public var assetId: String
     public var srcIn: Double
     public var srcOut: Double
+    /// Multicam: the picture comes from this angle (another clip), starting at `videoIn` in its own time.
+    /// The sound always comes from `assetId`.
+    public var video: String?
+    public var videoIn: Double?
     public var duration: Double { srcOut - srcIn }
+    public var videoAsset: String { video ?? assetId }
+    public var videoStart: Double { videoIn ?? srcIn }
 
     public init(id: String = UUID().uuidString, assetId: String, srcIn: Double, srcOut: Double) {
         self.id = id; self.assetId = assetId; self.srcIn = srcIn; self.srcOut = srcOut
     }
+}
+
+/// One camera of a multicam group. Its time = the sound angle's time − `offset`.
+public struct Angle: Codable, Equatable {
+    public var assetId: String
+    public var offset: Double
+    /// How well its sound matched the sound angle (0…1).
+    public var score: Double
+    public init(assetId: String, offset: Double, score: Double) { self.assetId = assetId; self.offset = offset; self.score = score }
+}
+
+/// From `at` (sound angle's source time) on, use this angle.
+public struct AngleCut: Codable, Equatable {
+    public var at: Double
+    public var angle: String
+    public init(at: Double, angle: String) { self.at = at; self.angle = angle }
+}
+
+/// The editor's own choice of angle for a stretch (sound angle's source time).
+public struct AngleOverride: Codable, Equatable {
+    public var span: TimeSpan
+    public var angle: String
+    public init(span: TimeSpan, angle: String) { self.span = span; self.angle = angle }
+}
+
+/// Cameras that filmed the same moment, synced by their sound.
+public struct MulticamGroup: Codable, Equatable, Identifiable {
+    public var id: String
+    /// The angle whose sound and transcript the edit uses.
+    public var audio: String
+    public var angles: [Angle]
+    /// Automatic angle choice (cut to whoever is speaking).
+    public var auto: [AngleCut] = []
+    public var overrides: [AngleOverride] = []
+    /// People usually in frame per angle (from face detection).
+    public var people: [String: Int] = [:]
+    public init(id: String, audio: String, angles: [Angle]) { self.id = id; self.audio = audio; self.angles = angles }
+    public func angle(_ id: String) -> Angle? { angles.first { $0.assetId == id } }
+    public func number(_ id: String) -> Int? { angles.firstIndex { $0.assetId == id }.map { $0 + 1 } }
 }
 
 public enum Pacing: String, Codable, CaseIterable {
@@ -175,6 +222,8 @@ public struct Project: Codable {
     public var takeGroups: [TakeGroup] = []
     /// Clips the editor left out of the edit entirely.
     public var excluded: Set<String> = []
+    /// Multicam groups: angles other than each group's sound angle don't appear in the story by themselves.
+    public var multicam: [MulticamGroup] = []
 
     public init(name: String, media: [MediaAsset], clips: [Clip], removed: [RemovedRange], pacing: Pacing) {
         self.name = name; self.media = media; self.clips = clips; self.removed = removed; self.pacing = pacing
@@ -182,7 +231,7 @@ public struct Project: Codable {
 
     enum CodingKeys: String, CodingKey {
         case version, name, media, clips, removed, pacing, notes, createdAt, updatedAt
-        case manualRemovals, restored, splits, findings, aiProvider, aiError, order, takeGroups, excluded
+        case manualRemovals, restored, splits, findings, aiProvider, aiError, order, takeGroups, excluded, multicam
         // Stage 1–2 files (one clip): read and converted, never written.
         case restoredSpans, splitPoints
     }
@@ -207,6 +256,7 @@ public struct Project: Codable {
         order = try c.decodeIfPresent([String].self, forKey: .order) ?? []
         takeGroups = try c.decodeIfPresent([TakeGroup].self, forKey: .takeGroups) ?? []
         excluded = try c.decodeIfPresent(Set<String>.self, forKey: .excluded) ?? []
+        multicam = try c.decodeIfPresent([MulticamGroup].self, forKey: .multicam) ?? []
         if let first = media.first?.id {
             if let old = try c.decodeIfPresent([TimeSpan].self, forKey: .restoredSpans), !old.isEmpty { restored[first, default: []] += old }
             if let old = try c.decodeIfPresent([Double].self, forKey: .splitPoints), !old.isEmpty { splits[first, default: []] += old }
@@ -223,13 +273,19 @@ public struct Project: Codable {
         try c.encode(splits, forKey: .splits); try c.encode(findings, forKey: .findings)
         try c.encodeIfPresent(aiProvider, forKey: .aiProvider); try c.encodeIfPresent(aiError, forKey: .aiError)
         try c.encode(order, forKey: .order); try c.encode(takeGroups, forKey: .takeGroups); try c.encode(excluded, forKey: .excluded)
+        try c.encode(multicam, forKey: .multicam)
     }
 
-    /// Clips in story order (excluded ones left out).
+    /// Clips in story order (excluded ones and the extra angles of multicam groups left out).
     public var storyOrder: [MediaAsset] {
         let listed = order.compactMap { id in media.first { $0.id == id } }
         let rest = media.filter { m in !order.contains(m.id) }
-        return (listed + rest).filter { !excluded.contains($0.id) }
+        let angles = Set(multicam.flatMap { g in g.angles.map(\.assetId).filter { $0 != g.audio } })
+        return (listed + rest).filter { !excluded.contains($0.id) && !angles.contains($0.id) }
+    }
+
+    public func group(of assetId: String) -> MulticamGroup? {
+        multicam.first { g in g.angles.contains { $0.assetId == assetId } }
     }
 
     public func asset(_ id: String) -> MediaAsset? { media.first { $0.id == id } }

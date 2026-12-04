@@ -12,7 +12,7 @@ Needs: macOS 14+, Xcode command-line tools, `ffmpeg`, `whisper-cli` (whisper.cpp
 
 ```bash
 swift build                                   # engine, CLI and app
-swift test                                    # 21 tests
+swift test                                    # 28 tests
 bash scripts/make-app.sh                      # packages ~/Applications/Bang On Editor.app
 .build/debug/boe analyze clip.MP4 --project out/          # cut a clip from the command line
 .build/debug/boe chat out/project.json "make it punchier"  # plain-English edit from the command line
@@ -79,8 +79,24 @@ Key ideas, so nobody undoes them by accident:
 - Tested on Episode 2 Scene 7 (4 clips: ordered 7.3 → 7 → 7.5, 7.6 vertical left out, 2:51 edit, no
   overlaps) and on the FX3 clip split into two takes (take matched, switched in the app and by asking).
 
+### Stage 4 — multicam (built and tested 4 Dec 2026, ~18 min, 16% of a Pro 5-hour window)
+- Import several cameras together (New Project from Clips, or select them in Finder → Open With). Every
+  clip's sound is measured first; cameras that recorded the same moment are **synced by their sound**
+  (FFT cross-correlation of the loudness, then sample-accurate on the raw audio) and become one multicam.
+- The camera with the clearest sound carries the sound and transcript; only it is transcribed (saves time).
+- **Auto-cut to whoever is speaking:** Apple Vision reads faces and lips 10×/s in every angle; each line of
+  the conversation votes for the angle where a mouth moves most, and the whole sequence is chosen at once
+  (Viterbi) so a lone "yeah" doesn't cut but a run of short lines does. Big single jumps (a can or a hand
+  over the mouth) are capped so drinking doesn't read as talking.
+- Changing angle never changes the sound. Keys **1–9** switch the shot under the playhead, **0** hands it back
+  to automatic; Clips tab shows each camera (offset, people in shot, match) with Show here / Automatic here /
+  Sync again; or ask ("stay on the two-shot while he says…"). Timeline colours and labels shots by camera.
+- Export: the picture comes from the chosen angle, the sound from the sound camera (movie and OTIO).
+- Tested: `cam 1`/`cam 2` (OS Pod, 1:52, 720p): synced at 0.000 s, 2 and 3 people found, 5 automatic cuts,
+  imported, switched and undone in the app. Pod Plus 1/2 excerpts (4K): synced at 224.94 s.
+
 ### Not yet signed off by the owner
-Stages 1–3 still need to be tried on the owner's own clips. Known gaps:
+Stages 1–4 still need to be tried on the owner's own clips. Known gaps:
 - In-app Export button not clicked in testing (export engine tested via the CLI).
 - OTIO import into Resolve not yet tried.
 - Cuts in the middle of a sentence (no pause nearby) can still clip a syllable.
@@ -95,6 +111,13 @@ Stages 1–3 still need to be tried on the owner's own clips. Known gaps:
 - Whisper sometimes invents text on noise (e.g. "What?" ×21); such lines can confuse matching.
 - No script import yet (planned in Stage 3, moved later): the order comes from the clips.
 - Clips are analysed one after another; hours of footage will be slow (Stage 9).
+- Stage 4: speaker detection is right on most of the test (checked against close-ups) but not all: some
+  stretches where the guest talks are on the hosts' camera. Lip reading at 720p is noisy.
+- Reading faces in 4K is slow (~3 min per 16 min of footage at 4 frames/s; more at 10/s) — needs proxies (Stage 9).
+- Both test pairs had identical sound on each camera (exported from an edit), so "whose mic is louder" isn't
+  used yet; real separate camera mics would add a second speaker cue.
+- The sound camera can't be changed yet (it's the clearest one); a separate audio recorder isn't supported yet.
+- No wide/reaction-shot rules yet (only "who's talking").
 
 ## What's left
 
@@ -105,19 +128,18 @@ signing it off on real footage.
 | # | Stage | What it adds | Size |
 |---|---|---|---|
 | 3 ✅ | **All your footage** | Many clips per project (bins); transcribes all of them; picks the best take of each line across takes and days; assembles the story; script import to cut against | 2× |
-| 4 | **Multicam** | Sync angles by their audio (and timecode when present); auto-cut to whoever is speaking; switch angles on the timeline and by asking ("stay on the wide here") | 2–3× |
+| 4 ✅ | **Multicam** | Sync angles by their audio (and timecode when present); auto-cut to whoever is speaking; switch angles on the timeline and by asking ("stay on the wide here") | 2–3× |
 | 5 | **Proper timeline** | Multiple video and audio tracks; B-roll on V2; move/ripple/roll edits; J and L cuts; transitions; markers | 2× |
 | 6 | **Original graphics** | Titles, lower thirds, animated stats and callouts built from scratch for each request (HyperFrames/GSAP from HyperCut), rendered and placed on the timeline, editable afterwards | 2–3× |
 | 7 | **Sound and captions** | Music with ducking under speech, broadcast loudness, sound effects, caption generation and styling | 1.5× |
 | 8 | **Style and references** | "Cut it like this video": analyse a reference's pacing, shot length and graphics style and apply it | 1.5× |
 | 9 | **Real-world scale** | Hours of 4K; proxies for smooth playback; background analysis; crash safety and project versions; speed and memory | 2× |
 
-### Stage 4 plan (next): multicam
-1. Group angles of the same moment: audio sync (cross-correlation of the loudness envelopes), timecode when present.
-2. One multicam clip per group; the story edit is cut on the synced group, not on one camera.
-3. Auto-switch to whoever is speaking (loudness per camera mic + face size), with a minimum shot length.
-4. Switch angles on the timeline and by asking ("stay on the wide here", "cut to Stuart when he laughs").
-5. Tests on synthetic offsets; then the owner's real multicam shoot.
+### Stage 5 plan (next): proper timeline
+1. Multiple video and audio tracks; B-roll on V2 over the A-roll.
+2. Move, ripple, roll and slip edits; J and L cuts (sound leads or trails the picture).
+3. Transitions (dissolve, dip) and markers.
+4. Ask panel drives them ("put the trampoline shot over this line", "let his voice start before the cut").
 
 ### Biggest risks
 1. "High-end" is taste, not a feature: it needs tuning on real footage over weeks, after the build.
@@ -131,3 +153,4 @@ signing it off on real footage.
 | Stage 1 | ~20 min | ~37% | ~5% |
 | Stage 2 | ~19 min | 38% (48→86%) | 5% (7→12%) |
 | Stage 3 | ~18 min | 28% (0→28%) | 3% (14→17%) |
+| Stage 4 | ~18 min | 16% (28→44%) | 2% (17→19%) |

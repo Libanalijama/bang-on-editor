@@ -30,6 +30,7 @@ public enum ProjectEditor {
             let slots = TakeMatcher.match(p, an, previous: p.takeGroups).slots
             p.clips = TakeMatcher.assemble(p, an, planned: planned, slots: slots)
         }
+        p.clips = Multicam.apply(p.clips, p)
         p.removed = removed
     }
 
@@ -104,6 +105,17 @@ public enum ProjectEditor {
     public static func setOrder(_ p: inout Project, _ an: Analyses, _ ids: [String]) {
         p.order = ids
         matchTakes(&p, an)
+    }
+
+    /// Multicam: uses `angle` (an asset id of the group) for a stretch of the sound angle's source time,
+    /// or hands that stretch back to the automatic choice when `angle` is nil.
+    public static func setAngle(_ p: inout Project, _ an: Analyses, asset: String, _ span: TimeSpan, angle: String?) {
+        guard span.duration > 0, let gi = p.multicam.firstIndex(where: { $0.audio == asset }) else { return }
+        var g = p.multicam[gi]
+        g.overrides = g.overrides.flatMap { o in CutPlanner.subtract([o.span], span).map { AngleOverride(span: $0, angle: o.angle) } }
+        if let angle, g.angle(angle) != nil { g.overrides.append(AngleOverride(span: span, angle: angle)) }
+        p.multicam[gi] = g
+        replan(&p, an)
     }
 
     /// Story order from the camera: timecode where both clips have it, otherwise file name.

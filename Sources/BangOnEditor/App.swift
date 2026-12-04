@@ -5,10 +5,11 @@ import SwiftUI
 
 /// Lets clips be opened from Finder ("Open With" / dropping on the Dock icon / `open -a`).
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    static var pendingOpen: ((URL) -> Void)?
+    static var pendingOpen: (([URL]) -> Void)?
     static var queued: [URL] = []
+    /// Files opened from the Finder (or `open`): several clips at once become one project.
     func application(_ application: NSApplication, open urls: [URL]) {
-        for u in urls { if let h = Self.pendingOpen { h(u) } else { Self.queued.append(u) } }
+        if let h = Self.pendingOpen { h(urls) } else { Self.queued += urls }
     }
 }
 
@@ -27,8 +28,8 @@ struct BangOnEditorApp: App {
             ContentView(store: store)
                 .frame(minWidth: 1100, minHeight: 720)
                 .onAppear {
-                    AppDelegate.pendingOpen = { url in Task { @MainActor in store.open(url) } }
-                    for u in AppDelegate.queued { store.open(u) }
+                    AppDelegate.pendingOpen = { urls in Task { @MainActor in store.open(urls) } }
+                    if !AppDelegate.queued.isEmpty { store.open(AppDelegate.queued) }
                     AppDelegate.queued = []
                 }
         }

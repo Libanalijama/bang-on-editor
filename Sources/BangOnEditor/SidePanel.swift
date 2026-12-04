@@ -165,10 +165,54 @@ struct ClipsView: View {
                     clipRow(m, number: (media.firstIndex { $0.id == m.id } ?? 0) + 1, position: k, count: order.count,
                             out: p?.excluded.contains(m.id) ?? false)
                 }
+                ForEach(p?.multicam ?? []) { g in
+                    Divider().padding(.vertical, 4)
+                    multicamSection(g)
+                }
                 Divider().padding(.vertical, 4)
                 takesSection
             }
             .padding(10)
+        }
+    }
+
+    func multicamSection(_ g: MulticamGroup) -> some View {
+        let here = store.shotHere
+        let onScreen = here?.group.id == g.id ? here?.clip.videoAsset : nil
+        let picked = here.map { h in g.overrides.contains { $0.span.contains((h.clip.srcIn + h.clip.srcOut) / 2) } } ?? false
+        let media = store.project?.media ?? []
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Multicam · \(g.angles.count) cameras synced by sound").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("Sync again") { store.resyncCameras() }.controlSize(.small).disabled(store.busy)
+            }
+            ForEach(Array(g.angles.enumerated()), id: \.element.assetId) { k, a in
+                let m = media.first { $0.id == a.assetId }
+                HStack(spacing: 6) {
+                    Text("\(k + 1)").font(.system(size: 11, weight: .bold)).frame(width: 18, height: 18)
+                        .background(Circle().fill(onScreen == a.assetId ? Color.orange.opacity(0.8) : Color.accentColor.opacity(0.35)))
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(m?.fileName ?? a.assetId).font(.system(size: 12, weight: .semibold)).lineLimit(1).truncationMode(.middle)
+                        Text([a.assetId == g.audio ? "sound + transcript" : String(format: "%+.2fs from the sound camera", -a.offset),
+                              g.people[a.assetId].map { "\($0) \($0 == 1 ? "person" : "people") in shot" },
+                              a.assetId == g.audio ? nil : String(format: "match %.0f%%", a.score * 100)].compactMap { $0 }.joined(separator: " · "))
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Show here") { store.switchAngle(k + 1) }.controlSize(.small)
+                        .disabled(here?.group.id != g.id || onScreen == a.assetId)
+                        .help("Use this camera for the shot under the playhead (key \(k + 1))")
+                }
+            }
+            HStack {
+                Text(here?.group.id == g.id ? (picked ? "This shot: your pick" : "This shot: automatic (whoever is speaking)") : "Playhead isn't on this multicam")
+                    .font(.caption2).foregroundStyle(.secondary)
+                Spacer()
+                Button("Automatic here") { store.automaticAngleHere() }.controlSize(.small).disabled(!picked)
+            }
+            Text("Keys 1–\(g.angles.count) switch the shot under the playhead, 0 hands it back. Or ask: “stay on the wide here”.")
+                .font(.caption2).foregroundStyle(.tertiary)
         }
     }
 

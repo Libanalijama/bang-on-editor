@@ -74,10 +74,11 @@ public enum EditAgent {
         public var take: Int?          // use_take: 1-based take number
         public var clip: Int?          // exclude_clip / include_clip: 1-based clip number
         public var order: [Int]?       // set_order: clip numbers in the new order
+        public var angle: Int?         // angle: 1-based angle number of the multicam group
         public init(op: String, from: Int? = nil, to: Int? = nil, id: String? = nil, pacing: String? = nil, index: Int? = nil,
-                    note: String? = nil, take: Int? = nil, clip: Int? = nil, order: [Int]? = nil) {
+                    note: String? = nil, take: Int? = nil, clip: Int? = nil, order: [Int]? = nil, angle: Int? = nil) {
             self.op = op; self.from = from; self.to = to; self.id = id; self.pacing = pacing; self.index = index; self.note = note
-            self.take = take; self.clip = clip; self.order = order
+            self.take = take; self.clip = clip; self.order = order; self.angle = angle
         }
     }
 
@@ -152,6 +153,10 @@ public enum EditAgent {
         // a new line at each long pause.
         var lines: [String] = []
         for m in p.media {
+            if let g = p.group(of: m.id), g.audio != m.id {
+                lines.append("— CLIP \(clipNo[m.id]!): \(m.fileName) — camera angle \(g.number(m.id)!) of clip \(clipNo[g.audio] ?? 0)'s multicam (picture only)")
+                continue
+            }
             guard let a = an[m.id], let base = sw.start[m.id] else {
                 lines.append("— CLIP \(clipNo[m.id]!): \(m.fileName) (not analysed yet)"); continue
             }
@@ -184,6 +189,27 @@ public enum EditAgent {
                 return "take \(ti + 1) = clip \(clipNo[t.assetId] ?? 0) words \(s)–\(e)\(ti == g.chosen ? " (IN USE)" : "")"
             }.joined(separator: "; ")
             return "t\(gi + 1): “\(g.text.prefix(60))” — \(opts)"
+        }
+
+        // Multicam: the angles, and which one is on screen for each stretch of kept words.
+        var multicam: [String] = []
+        for g in p.multicam {
+            let names = g.angles.enumerated().map { k, a in
+                "angle \(k + 1) = clip \(clipNo[a.assetId] ?? 0) \(p.asset(a.assetId)?.fileName ?? "")" + (g.people[a.assetId].map { ", shows \($0) \($0 == 1 ? "person" : "people")" } ?? "")
+            }.joined(separator: "; ")
+            multicam.append("Clip \(clipNo[g.audio] ?? 0) is a multicam: \(names). Sound from angle \(g.number(g.audio) ?? 1).")
+            var runs: [(Int, Int, Int)] = []      // first word, last word, angle
+            if let a = an[g.audio], let base = sw.start[g.audio] {
+                for (i, w) in a.words.enumerated() {
+                    let mid = (w.start + w.end) / 2
+                    guard let c = p.clips.first(where: { $0.assetId == g.audio && mid >= $0.srcIn && mid < $0.srcOut }),
+                          let n = g.number(c.videoAsset) else { continue }
+                    if let last = runs.last, last.2 == n { runs[runs.count - 1].1 = base + i } else { runs.append((base + i, base + i, n)) }
+                }
+            }
+            let yours = g.overrides.count
+            multicam.append("On screen now: " + runs.prefix(80).map { "words \($0.0)–\($0.1) angle \($0.2)" }.joined(separator: "; ")
+                            + " (automatic: cut to whoever is speaking\(yours > 0 ? "; \(yours) stretches chosen by the editor" : ""))")
         }
 
         var here = "Playhead: \(formatTime(c.playhead, fps: fps)) on the edit"
@@ -228,6 +254,7 @@ public enum EditAgent {
         \(cuts.isEmpty ? "none" : cuts.joined(separator: "\n"))
         Lines said in more than one take:
         \(takes.isEmpty ? "none" : takes.joined(separator: "\n"))
+        \(multicam.isEmpty ? "" : "MULTICAM:\n" + multicam.joined(separator: "\n"))
         \(here). \(sel)
 
         CONVERSATION SO FAR:
@@ -246,6 +273,9 @@ public enum EditAgent {
         - {"op":"use_take","id":"t2","take":3}: use take 3 of line t2 instead ("use the other take", "the first one was better").
         - {"op":"exclude_clip","clip":N} / {"op":"include_clip","clip":N}: leave a whole clip out of the edit / put it back.
         - {"op":"set_order","order":[3,1,2]}: put the clips in this story order (all clip numbers in the edit).
+        - {"op":"angle","from":A,"to":B,"angle":N}: show camera angle N of the multicam while words A..B play \
+        ("stay on the wide here", "cut to him when he laughs", "use cam 2 for this bit"). The sound doesn't change.
+        - {"op":"auto_angle","from":A,"to":B}: hand words A..B back to the automatic angle choice.
 
         HOW TO DECIDE:
         - "this", "this bit", "here", "that line" mean the selection if there is one, otherwise the sentence at the playhead.
@@ -285,6 +315,8 @@ public enum EditAgent {
             case "use_take": return "use_take \(o.id ?? "?") take \(o.take ?? -1)"
             case "exclude_clip", "include_clip": return "\(o.op) \(o.clip ?? -1)"
             case "set_order": return "set_order \(o.order ?? [])"
+            case "angle": return "angle \(o.angle ?? -1) for \(o.from ?? -1)–\(o.to ?? -1)"
+            case "auto_angle": return "auto_angle \(o.from ?? -1)–\(o.to ?? -1)"
             default: return o.op
             }
         }.joined(separator: ", ")
@@ -399,6 +431,25 @@ public enum EditAgent {
                 let ids = ks.map { p.media[$0 - 1].id }
                 ProjectEditor.setOrder(&p, an, ids + p.media.map(\.id).filter { !ids.contains($0) })
                 applied.append("Clips now in the order \(ks.map(String.init).joined(separator: ", "))")
+            case "angle", "auto_angle":
+                guard let r = range(o) else { rejected.append("\(o.op) \(o.from ?? -1)–\(o.to ?? -1): not in the footage"); continue }
+                var did = false
+                for part in sw.split(r) {
+                    guard let g = p.multicam.first(where: { $0.audio == part.assetId }), let a = an[part.assetId],
+                          let m = p.asset(part.assetId) else { continue }
+                    var target: String?
+                    if o.op == "angle" {
+                        guard let k = o.angle, k >= 1, k <= g.angles.count else { continue }
+                        target = g.angles[k - 1].assetId
+                    }
+                    let span = ProjectEditor.restoreSpan(a, part.range, assetDuration: m.duration, pacing: p.pacing)
+                    ProjectEditor.setAngle(&p, an, asset: part.assetId, span, angle: target)
+                    mark(part.assetId, a.words[part.range.lowerBound].start)
+                    did = true
+                }
+                guard did else { rejected.append("\(o.op) \(o.angle ?? 0) for words \(r.lowerBound)–\(r.upperBound): not a multicam angle there"); continue }
+                applied.append(o.op == "angle" ? "Angle \(o.angle!) for \(quote(r)) (words \(r.lowerBound)–\(r.upperBound))"
+                                               : "Automatic angles for \(quote(r)) (words \(r.lowerBound)–\(r.upperBound))")
             case "undo":
                 undo = true
             default:

@@ -39,22 +39,28 @@ public enum CompositionBuilder {
         var frameDuration = CMTime(value: 1001, timescale: 60000)
         var transformSet = false
 
+        func tracks(_ asset: MediaAsset) async throws -> (AVAssetTrack?, AVAssetTrack?) {
+            if let c = cache[asset.id] { return c }
+            let av = AVURLAsset(url: URL(fileURLWithPath: asset.path), options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+            let v = try await av.loadTracks(withMediaType: .video).first
+            let a = try await av.loadTracks(withMediaType: .audio).first
+            cache[asset.id] = (v, a)
+            sources.append(av)
+            return (v, a)
+        }
         for clip in project.clips {
             guard let asset = project.asset(clip.assetId) else { continue }
-            if cache[asset.id] == nil {
-                let av = AVURLAsset(url: URL(fileURLWithPath: asset.path), options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
-                let v = try await av.loadTracks(withMediaType: .video).first
-                let a = try await av.loadTracks(withMediaType: .audio).first
-                cache[asset.id] = (v, a)
-                sources.append(av)
-            }
-            let (srcV, srcA) = cache[asset.id]!
+            // Multicam: picture from the chosen angle, sound from the sound angle.
+            let vAsset = project.asset(clip.videoAsset) ?? asset
+            let (_, srcA) = try await tracks(asset)
+            let (srcV, _) = try await tracks(vAsset)
             let start = cmTime(clip.srcIn, asset)
             let dur = cmTime(clip.srcOut, asset) - start
             guard dur > .zero else { continue }
             let range = CMTimeRange(start: start, duration: dur)
+            let vRange = CMTimeRange(start: cmTime(clip.videoStart, vAsset), duration: dur)
             if let srcV {
-                try vTrack.insertTimeRange(range, of: srcV, at: cursor)
+                try vTrack.insertTimeRange(vRange, of: srcV, at: cursor)
                 if !transformSet {
                     vTrack.preferredTransform = try await srcV.load(.preferredTransform)
                     renderSize = CGSize(width: asset.width, height: asset.height)
@@ -137,10 +143,11 @@ public enum Exporter {
         }
         func clips(kind: String) -> [[String: Any]] {
             project.clips.enumerated().compactMap { (i, c) -> [String: Any]? in
-                guard let a = project.asset(c.assetId) else { return nil }
+                // Multicam: the video track takes the chosen angle; the audio track the sound angle.
+                guard let a = project.asset(kind == "Video" ? c.videoAsset : c.assetId) else { return nil }
                 let rate = a.fps
                 let tc0 = Double(a.startTimecodeFrames ?? 0)
-                let inF = (c.srcIn / a.frameDuration).rounded() + tc0
+                let inF = ((kind == "Video" ? c.videoStart : c.srcIn) / a.frameDuration).rounded() + tc0
                 let durF = (c.duration / a.frameDuration).rounded()
                 let availF = (a.duration / a.frameDuration).rounded()
                 return [
