@@ -77,15 +77,12 @@ public enum EditAgent {
         public var angle: Int?         // angle: 1-based angle number of the multicam group
         public var seconds: Double?    // dissolve length, or audio_lead (J > 0, L < 0)
         public var start: Double?      // broll: where in the B-roll clip to start (seconds)
-        // graphic / edit_graphic / brand
-        public var kind: String?
-        public var text: String?
-        public var sub: String?
-        public var position: String?
-        public var motion: String?
-        public var accent: String?
+        // graphic / revise_graphic / move_graphic / brand
+        public var brief: String?
+        public var label: String?
         public var font: String?
-        public var color: String?
+        public var colors: [String]?
+        public var style: String?
         public init(op: String, from: Int? = nil, to: Int? = nil, id: String? = nil, pacing: String? = nil, index: Int? = nil,
                     note: String? = nil, take: Int? = nil, clip: Int? = nil, order: [Int]? = nil, angle: Int? = nil,
                     seconds: Double? = nil, start: Double? = nil) {
@@ -116,6 +113,7 @@ public enum EditAgent {
         public var undo = false               // the editor asked to undo the last change
         public var previewAt: Double?         // source time of the first change
         public var previewAsset: String?      // …in this clip
+        public var graphicJobs: [String] = [] // graphics to design or change now (ids); slow, so the caller runs them
     }
 
     // MARK: Ask
@@ -254,11 +252,14 @@ public enum EditAgent {
         let placedG = Set(p.placedGraphics.map(\.graphic.id))
         for (k, g) in p.graphics.enumerated() {
             let at = wordAt(g.anchorAsset, g.anchorSource).map { "word \($0)" } ?? "?"
-            timeline.append("g\(k + 1): \(g.kind.rawValue) at \(at), \(String(format: "%.1fs", g.duration)), \(g.place.rawValue), \(g.move.rawValue)\(g.accent.map { ", accent \($0)" } ?? ""): “\(g.text)”\(g.sub.isEmpty ? "" : " / “\(g.sub)”")\(placedG.contains(g.id) ? "" : " (its moment is cut, not showing)")")
+            var line = "g\(k + 1): graphic “\(g.label)” at \(at), \(String(format: "%.1fs", g.duration)), \(g.status.rawValue)"
+            if !placedG.contains(g.id) { line += " (its moment is cut, not showing)" }
+            line += ". Brief: \(g.brief.prefix(300))"
+            if !g.revisions.isEmpty { line += " Changes made: " + g.revisions.map { "“\($0.prefix(120))”" }.joined(separator: "; ") }
+            if let m = g.message { line += " Designer's note: \(m.prefix(160))" }
+            timeline.append(line)
         }
-        if !p.graphics.isEmpty || p.brand != Brand() {
-            timeline.append("Brand: font \(p.brand.font), text \(p.brand.text), accent \(p.brand.accent)")
-        }
+        if !p.brand.isEmpty { timeline.append("House style for graphics: \(p.brand.summary)") }
 
         var here = "Playhead: \(formatTime(c.playhead, fps: fps)) on the edit"
         if let loc = p.locate(c.playhead), let a = an[p.clips[loc.index].assetId] {
@@ -332,19 +333,23 @@ public enum EditAgent {
         - {"op":"audio_lead","index":N,"seconds":S}: at the cut before word N, sound leads the picture by S seconds \
         (J-cut, "hear him before we see him") or trails it if S is negative (L-cut, "stay on her while he starts"); 0 resets.
         - {"op":"marker","index":N,"note":"text"} / {"op":"remove_marker","id":"m2"}: a note on the timeline at word N.
-        - {"op":"graphic","kind":K,"text":"…","sub":"…","from":A,"to":B,"position":P,"motion":M,"accent":"#RRGGBB"}: \
-        a graphic over words A..B (or "index":N with "seconds":S, default 4). K is one of: title (big centred words, \
-        sub under it), lower_third (name in text, role/title in sub; use when someone is introduced or first speaks), \
-        callout (short punchy note in a coloured box, ≤6 words), stat (a number in text like "73%" or "$1.2M" — it \
-        counts up — with what it means in sub), quote (a line worth repeating in text, who said it in sub). \
-        P: top_left, top, top_right, left, center, right, bottom_left, bottom, bottom_right (leave out for the usual \
-        place). M: fade, rise, slide, pop, wipe (leave out for the usual). accent only if asked for a colour. \
-        Write the words yourself from what is said — spell names as the editor does, keep it short, no full stops.
-        - {"op":"edit_graphic","id":"g2", then any of "kind","text","sub","position","motion","accent","seconds"}: change a graphic.
-        - {"op":"remove_graphic","id":"g2"}
-        - {"op":"brand","font":"Family Name","color":"#RRGGBB","accent":"#RRGGBB"}: the house look for all graphics.
+        - {"op":"graphic","label":"short name","brief":"…","from":A,"to":B}: a motion graphic over words A..B (or \
+        "index":N with "seconds":S). A motion designer builds it from scratch in HTML/CSS/SVG/canvas/WebGL with GSAP \
+        animation, rendered with transparency over the footage, so ANYTHING is possible: name supers, kinetic \
+        typography timed to the words, pop-up captions, stats that count up, animated charts and maps, emoji/icon \
+        bursts, arrows and circles pointing at things, progress bars, subscribe prompts, full-frame title cards, \
+        styles copied from any creator (MrBeast, Nico Omilana, Ali Abdaal, …). Write the brief as a creative director: \
+        what it shows (exact words, spelled as the editor spells them), the look and energy (typeface feel, colours, \
+        shapes, texture), the motion (how it enters, what moves when, which spoken words it hits), where on screen, \
+        and any reference style. Don't invent facts or numbers that weren't said or given.
+        - {"op":"revise_graphic","id":"g2","brief":"the change, in full sentences","seconds":S}: change an existing \
+        graphic ("bigger", "make it yellow", "slower in", "say X instead"); seconds only to change its length.
+        - {"op":"move_graphic","id":"g2","index":N}: move a graphic to start at word N. {"op":"remove_graphic","id":"g2"}
+        - {"op":"brand","font":"…","colors":["#RRGGBB",…],"style":"house style notes"}: the house look every new graphic starts from.
 
         HOW TO DECIDE:
+        - The project state above (footage, cuts, TIMELINE EXTRAS) is the truth. If the conversation mentions a \
+        graphic, B-roll or change that isn't listed there, it was undone or failed: make it again, don't say it's there.
         - "this", "this bit", "here", "that line" mean the selection if there is one, otherwise the sentence at the playhead.
         - "that" / "it" in a follow-up usually means the thing the last change touched. To bring back what the last \
         change removed, restore those same words. Prefer exact word ranges from the conversation.
@@ -388,8 +393,8 @@ public enum EditAgent {
             case "remove_broll", "remove_marker": return "\(o.op) \(o.id ?? "?")"
             case "dissolve", "audio_lead": return "\(o.op) \(o.seconds ?? 0)s at \(o.index ?? -1)"
             case "marker": return "marker at \(o.index ?? -1)"
-            case "graphic": return "\(o.kind ?? "graphic") “\(o.text ?? "")”"
-            case "edit_graphic", "remove_graphic": return "\(o.op) \(o.id ?? "?")"
+            case "graphic": return "graphic “\(o.label ?? o.brief?.prefix(40).description ?? "")”"
+            case "revise_graphic", "move_graphic", "remove_graphic": return "\(o.op) \(o.id ?? "?")"
             default: return o.op
             }
         }.joined(separator: ", ")
@@ -418,6 +423,7 @@ public enum EditAgent {
     public static func apply(_ ops: [Operation], to project: Project, analyses an: [String: MediaAnalysis]) -> Outcome {
         var p = project
         var applied: [String] = [], rejected: [String] = []
+        var jobs: [String] = []
         var seek: Int?
         var undo = false
         let sw = StoryWords(project, an)
@@ -568,9 +574,7 @@ public enum EditAgent {
                 p.markers.remove(at: k - 1)
                 applied.append("Removed marker m\(k)")
             case "graphic":
-                guard let kind = Graphic.Kind(rawValue: o.kind ?? ""), let text = o.text, !text.isEmpty else {
-                    rejected.append("graphic: needs a kind and words"); continue
-                }
+                guard let brief = o.brief, !brief.isEmpty else { rejected.append("graphic: needs a brief"); continue }
                 let r = range(o) ?? o.index.flatMap { i in i >= 0 && i < n ? i...i : nil }
                 guard let r else { rejected.append("graphic: needs a place (words or index)"); continue }
                 let first = sw.entries[r.lowerBound], last = sw.entries[r.upperBound]
@@ -579,45 +583,57 @@ public enum EditAgent {
                 }
                 var len = o.seconds ?? 4
                 if o.seconds == nil, r.count > 1, let t1 = p.timelineTime(asset: last.assetId, source: max(first.word.start, last.word.end - 0.01)) {
-                    len = max(2, t1 - t0 + 0.3)
+                    len = max(1.5, t1 - t0 + 0.4)
                 }
-                let g = Graphic(kind: kind, text: text, sub: o.sub ?? "", anchorAsset: first.assetId, anchorSource: first.word.start,
-                                duration: len, position: o.position.flatMap(Graphic.Position.init), motion: o.motion.flatMap(Graphic.Motion.init),
-                                accent: o.accent)
-                ProjectEditor.addGraphic(&p, g)
+                len = max(0.5, min(60, len, p.duration - t0))
+                let label = o.label.flatMap { $0.isEmpty ? nil : $0 } ?? String(brief.prefix(40))
+                let g = Graphic(label: label, brief: brief, anchorAsset: first.assetId, anchorSource: first.word.start, duration: len)
+                p.graphics.append(g)
+                jobs.append(g.id)
                 mark(first.assetId, first.word.start)
-                applied.append(String(format: "%@ “%@” at word %d (%.1fs)", kind.label, text, r.lowerBound, min(30, len)))
-            case "edit_graphic", "remove_graphic":
+                applied.append(String(format: "Designing graphic g%d “%@” at word %d (%.1fs)", p.graphics.count, label, r.lowerBound, len))
+            case "revise_graphic", "move_graphic", "remove_graphic":
                 guard let id = o.id, let k = Int(id.dropFirst()), k >= 1, k <= p.graphics.count else { rejected.append("\(o.op) \(o.id ?? "?"): no such graphic"); continue }
                 let g = p.graphics[k - 1]
                 mark(g.anchorAsset, g.anchorSource)
                 if o.op == "remove_graphic" {
-                    ProjectEditor.removeGraphic(&p, id: g.id)
-                    applied.append("Removed \(g.kind.label.lowercased()) g\(k) “\(g.text)”"); continue
+                    p.graphics.remove(at: k - 1)
+                    jobs.removeAll { $0 == g.id }
+                    applied.append("Removed graphic g\(k) “\(g.label)”"); continue
                 }
-                ProjectEditor.updateGraphic(&p, id: g.id) { x in
-                    if let v = o.kind.flatMap(Graphic.Kind.init) { x.kind = v }
-                    if let v = o.text { x.text = v }
-                    if let v = o.sub { x.sub = v }
-                    if let v = o.position.flatMap(Graphic.Position.init) { x.position = v }
-                    if let v = o.motion.flatMap(Graphic.Motion.init) { x.motion = v }
-                    if let v = o.accent { x.accent = v.isEmpty ? nil : v }
-                    if let v = o.seconds { x.duration = v }
+                if o.op == "move_graphic" {
+                    guard let i = o.index, i >= 0, i < n else { rejected.append("move_graphic: needs a word"); continue }
+                    let e = sw.entries[i]
+                    guard p.timelineTime(asset: e.assetId, source: e.word.start) != nil else { rejected.append("move_graphic: word \(i) is cut"); continue }
+                    p.graphics[k - 1].anchorAsset = e.assetId; p.graphics[k - 1].anchorSource = e.word.start
+                    applied.append("Moved g\(k) “\(g.label)” to word \(i)"); continue
                 }
-                applied.append("Changed g\(k) “\(p.graphics[k - 1].text)”")
+                var change = o.brief ?? ""
+                if let s = o.seconds, abs(s - g.duration) > 0.05 {
+                    p.graphics[k - 1].duration = max(0.5, min(60, s))
+                    change += (change.isEmpty ? "" : " ") + String(format: "Make it %.1f seconds long (retime the animation to fit).", s)
+                }
+                guard !change.isEmpty else { rejected.append("revise_graphic g\(k): no change given"); continue }
+                // Several changes before it runs are made together.
+                p.graphics[k - 1].pending = [g.pending, change].compactMap { $0 }.joined(separator: " Also: ")
+                p.graphics[k - 1].status = .queued
+                if !jobs.contains(g.id) { jobs.append(g.id) }
+                applied.append("Changing g\(k) “\(g.label)”: \(change.prefix(80))")
             case "brand":
-                if let f = o.font, !f.isEmpty { p.brand.font = f }
-                if let c = o.color, !c.isEmpty { p.brand.text = c }
-                if let a = o.accent, !a.isEmpty { p.brand.accent = a }
-                applied.append("Brand: \(p.brand.font), text \(p.brand.text), accent \(p.brand.accent)")
+                if let f = o.font { p.brand.font = f }
+                if let c = o.colors { p.brand.colors = c }
+                if let s = o.style { p.brand.style = s }
+                applied.append("House style: \(p.brand.summary)")
             case "undo":
                 undo = true
             default:
                 rejected.append("\(o.op): not something I can do")
             }
         }
-        return Outcome(project: p, applied: applied, rejected: rejected, seekWord: seek, undo: undo,
-                       previewAt: firstAt?.1, previewAsset: firstAt?.0)
+        var outcome = Outcome(project: p, applied: applied, rejected: rejected, seekWord: seek, undo: undo,
+                              previewAt: firstAt?.1, previewAsset: firstAt?.0)
+        outcome.graphicJobs = jobs.filter { id in p.graphics.contains { $0.id == id } }
+        return outcome
     }
 
     /// True if a change would take out more than half of what's left: too big to apply without a look first.

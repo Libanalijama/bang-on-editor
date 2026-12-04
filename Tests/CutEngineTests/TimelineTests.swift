@@ -59,28 +59,41 @@ final class TimelineTests: XCTestCase {
     }
 }
 
-/// Stage 6: graphics pinned to the story, count-up text, layers built for every kind.
+/// Stage 6: graphics designed from scratch — model, placement, briefs, Ask operations.
 final class GraphicsTests: XCTestCase {
-    func testGraphicFollowsTheEditAndRendersEveryKind() {
+    func testGraphicFollowsTheEditAndSurvivesSaving() {
         var p = TimelineTests().project()
-        for (i, k) in Graphic.Kind.allCases.enumerated() {
-            ProjectEditor.addGraphic(&p, Graphic(kind: k, text: "Test \(i) 42%", sub: "sub", anchorAsset: "a", anchorSource: 31 + Double(i), duration: 3))
-        }
-        XCTAssertEqual(p.placedGraphics.first?.start ?? -1, 11, accuracy: 1e-9)
+        p.graphics.append(Graphic(label: "pop", brief: "a pop-up", anchorAsset: "a", anchorSource: 32, duration: 3))
+        XCTAssertEqual(p.placedGraphics.first?.start ?? -1, 12, accuracy: 1e-9)
         p.clips[0].srcIn = 15
-        XCTAssertEqual(p.placedGraphics.first?.start ?? -1, 6, accuracy: 1e-9, "moves with a cut earlier in the story")
-        let root = GraphicsRenderer.layer(p, size: CGSize(width: 1920, height: 1080))
-        XCTAssertEqual(root.sublayers?.count, Graphic.Kind.allCases.count)
-        // Survives saving.
+        XCTAssertEqual(p.placedGraphics.first?.start ?? -1, 7, accuracy: 1e-9, "moves with a cut earlier in the story")
+        p.brand.style = "MrBeast"
         let back = try! JSONDecoder().decode(Project.self, from: JSONEncoder().encode(p))
         XCTAssertEqual(back.graphics, p.graphics)
         XCTAssertEqual(back.brand, p.brand)
     }
 
-    func testCountUpKeepsPrefixSuffixAndDecimals() {
-        let f = GraphicsRenderer.countFrames("$1.25M")
-        XCTAssertEqual(f.first, "$0.00M"); XCTAssertEqual(f.last, "$1.25M")
-        XCTAssertEqual(GraphicsRenderer.countFrames("12,500 fans").last, "12,500 fans")
-        XCTAssertEqual(GraphicsRenderer.countFrames("No number"), ["No number"])
+    func testOldTemplateGraphicsDontBreakAProject() throws {
+        var json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(TimelineTests().project())) as! [String: Any]
+        json["graphics"] = [["id": "x", "kind": "stat", "text": "73%"]]
+        json["brand"] = ["font": "Avenir Next", "panelOpacity": 0.7]
+        let p = try JSONDecoder().decode(Project.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertTrue(p.graphics.isEmpty)
+        XCTAssertEqual(p.clips.count, 2)
+    }
+
+    func testBriefCarriesSpeechTimingAndChanges() {
+        var g = Graphic(label: "pop", brief: "Big yellow 100 PERCENT", anchorAsset: "a", anchorSource: 32, duration: 3)
+        g.revisions = ["make it red"]; g.pending = "slower in"
+        let b = GraphicStudio.brief(g, project: TimelineTests().project(), size: CGSize(width: 1920, height: 1080), duration: 3,
+                                    speech: " 0.00  one hundred percent")
+        XCTAssertTrue(b.contains("1920×1080") && b.contains("3.00 s"))
+        XCTAssertTrue(b.contains("1. make it red") && b.contains("slower in") && b.contains("one hundred percent"))
+    }
+
+    func testReviewScriptSamplesTheWholeGraphic() {
+        let s = GraphicStudio.reviewScript(size: CGSize(width: 1920, height: 1080), duration: 6)
+        XCTAssertTrue(s.contains("0.50 1.50 2.50 3.50 4.50 5.50"))
+        XCTAssertTrue(s.contains("tile=3x2") && s.contains("--format mov"))
     }
 }

@@ -341,50 +341,96 @@ struct FlowLayout: Layout {
     }
 }
 
-/// Edits the selected graphic. Everything here can also be done by asking.
+/// The selected graphic: what it is, how it's going, and asking for changes.
 struct GraphicInspector: View {
     @ObservedObject var store: EditorStore
+    @State private var change = ""
+    @State private var seconds: Double = 0
 
     var body: some View {
         if let g = store.selectedGraphic {
+            let step = store.graphicSteps[g.id]
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("Graphic").font(.headline)
+                    Text(g.label).font(.headline).lineLimit(1)
                     Spacer()
                     Button { store.selectedGraphicID = nil } label: { Image(systemName: "xmark.circle.fill") }
                         .buttonStyle(.borderless).help("Done")
                 }
-                Picker("Kind", selection: Binding(get: { g.kind }, set: { v in store.editGraphic { $0.kind = v } })) {
-                    ForEach(Graphic.Kind.allCases, id: \.self) { Text($0.label).tag($0) }
+                if let step {
+                    HStack(spacing: 6) { ProgressView().controlSize(.mini); Text(step + "…").foregroundStyle(.secondary) }
+                } else if g.status == .failed {
+                    Text(g.message ?? "It failed.").foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                    Button("Try Again") { store.retryGraphic(g.id) }
+                } else if g.status != .ready {
+                    Text("Stopped before it finished.").foregroundStyle(.secondary)
+                    Button("Carry On") { store.retryGraphic(g.id) }
+                } else if let m = g.message {
+                    Text(m).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
-                TextField(g.kind == .stat ? "Number, e.g. 73%" : "Text", text: Binding(get: { g.text }, set: { v in store.editGraphic { $0.text = v } }))
-                TextField(g.kind == .lowerThird ? "Role" : g.kind == .quote ? "Who said it" : "Second line", text: Binding(get: { g.sub }, set: { v in store.editGraphic { $0.sub = v } }))
-                HStack {
-                    Picker("Place", selection: Binding(get: { g.place }, set: { v in store.editGraphic { $0.position = v } })) {
-                        ForEach(Graphic.Position.allCases, id: \.self) { Text($0.rawValue.replacingOccurrences(of: "_", with: " ")).tag($0) }
-                    }
-                    Picker("Motion", selection: Binding(get: { g.move }, set: { v in store.editGraphic { $0.motion = v } })) {
-                        ForEach(Graphic.Motion.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                    }
+                DisclosureGroup("Brief") {
+                    ScrollView { Text(([g.brief] + g.revisions.map { "Then: " + $0 }).joined(separator: "\n\n")).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 120)
                 }
                 HStack {
-                    Stepper(String(format: "%.1f s", g.duration), value: Binding(get: { g.duration }, set: { v in store.editGraphic { $0.duration = v } }), in: 0.5...30, step: 0.5)
+                    TextField("Change it… (e.g. bigger, red, slower in)", text: $change, axis: .vertical).lineLimit(1...4)
+                        .onSubmit(send)
+                    Button("Send", action: send).disabled(change.trimmingCharacters(in: .whitespaces).isEmpty || step != nil)
+                }
+                HStack {
+                    Stepper(String(format: "Length %.1f s", seconds), value: $seconds, in: 0.5...60, step: 0.5)
+                    if abs(seconds - g.duration) > 0.05 {
+                        Button("Retime") { store.reviseSelectedGraphic("", seconds: seconds) }.disabled(step != nil)
+                    }
                     Spacer()
-                    ColorPicker("Accent", selection: Binding(
-                        get: { Color(cgColor: GraphicsRenderer.color(g.accent ?? store.project?.brand.accent ?? "#F5B700")) },
-                        set: { c in store.editGraphic { $0.accent = Self.hex(c) } }), supportsOpacity: false)
-                    if g.accent != nil {
-                        Button("Brand") { store.editGraphic { $0.accent = nil } }.help("Use the brand's accent colour")
+                    let versions = store.projectDir.map { GraphicStudio.versions($0, g.id) } ?? []
+                    if versions.count > 1 {
+                        Picker("", selection: Binding(get: { g.version }, set: { store.useGraphicVersion($0) })) {
+                            ForEach(versions, id: \.self) { Text("v\($0)").tag($0) }
+                        }.labelsHidden().frame(width: 64).help("Switch between the versions made so far")
                     }
+                    Button { store.revealGraphicFiles() } label: { Image(systemName: "folder") }
+                        .buttonStyle(.borderless).help("Show the graphic's HyperFrames files")
                 }
             }
             .controlSize(.small)
             .padding(10)
+            .onAppear { seconds = g.duration }
+            .onChange(of: g.id) { _, _ in seconds = g.duration; change = "" }
+            .onChange(of: g.duration) { _, d in seconds = d }
         }
     }
 
-    static func hex(_ c: Color) -> String {
-        let n = NSColor(c).usingColorSpace(.sRGB) ?? .white
-        return String(format: "#%02X%02X%02X", Int(n.redComponent * 255), Int(n.greenComponent * 255), Int(n.blueComponent * 255))
+    func send() {
+        let c = change.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !c.isEmpty else { return }
+        store.reviseSelectedGraphic(c, seconds: abs(seconds - (store.selectedGraphic?.duration ?? seconds)) > 0.05 ? seconds : nil)
+        change = ""
+    }
+}
+
+/// Describe a graphic in your own words; the designer builds it at the playhead.
+struct NewGraphicSheet: View {
+    @ObservedObject var store: EditorStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var brief = ""
+    @State private var seconds = 4.0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("New graphic at \(formatTime(store.currentTime))").font(.headline)
+            Text("Describe it like you'd brief a motion designer: what it says, the look, how it moves, where it sits. Any style — MrBeast pop-ups, Nico-style captions, animated charts, a full-screen title card.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            TextEditor(text: $brief).font(.body).frame(minHeight: 120).border(Color.secondary.opacity(0.3))
+            HStack {
+                Stepper(String(format: "Length %.1f s", seconds), value: $seconds, in: 0.5...60, step: 0.5)
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Design It") { store.newGraphic(brief: brief, seconds: seconds); dismiss() }
+                    .keyboardShortcut(.defaultAction).disabled(brief.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(16)
+        .frame(width: 460)
     }
 }

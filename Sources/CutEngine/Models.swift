@@ -311,8 +311,9 @@ public struct Project: Codable {
         broll = try c.decodeIfPresent(Set<String>.self, forKey: .broll) ?? []
         cutStyles = try c.decodeIfPresent([CutStyle].self, forKey: .cutStyles) ?? []
         markers = try c.decodeIfPresent([Marker].self, forKey: .markers) ?? []
-        graphics = try c.decodeIfPresent([Graphic].self, forKey: .graphics) ?? []
-        brand = try c.decodeIfPresent(Brand.self, forKey: .brand) ?? Brand()
+        // Graphics from the first (template) design are dropped rather than failing the whole project.
+        graphics = (try? c.decodeIfPresent([Graphic].self, forKey: .graphics)) ?? []
+        brand = (try? c.decodeIfPresent(Brand.self, forKey: .brand)) ?? Brand()
         if let first = media.first?.id {
             if let old = try c.decodeIfPresent([TimeSpan].self, forKey: .restoredSpans), !old.isEmpty { restored[first, default: []] += old }
             if let old = try c.decodeIfPresent([Double].self, forKey: .splitPoints), !old.isEmpty { splits[first, default: []] += old }

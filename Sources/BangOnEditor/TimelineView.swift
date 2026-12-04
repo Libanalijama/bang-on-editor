@@ -146,10 +146,18 @@ struct TimelineView: View {
             let dx = overlayShift?.id == gr.id ? overlayShift!.dx : 0
             let r = CGRect(x: x(s) + dx, y: gY + 2, width: max(4, CGFloat(gr.duration) * CGFloat(store.zoom) - 1), height: Self.gfx - 4)
             let sel = gr.id == store.selectedGraphicID
-            ctx.fill(Path(roundedRect: r, cornerRadius: 4), with: .color(sel ? Color(red: 0.75, green: 0.5, blue: 1) : Color(red: 0.5, green: 0.3, blue: 0.8)))
+            let step = store.graphicSteps[gr.id]
+            let base: Color = gr.status == .failed && step == nil ? Color(red: 0.75, green: 0.2, blue: 0.25)
+                : (gr.status == .ready && step == nil) ? Color(red: 0.5, green: 0.3, blue: 0.8) : Color(red: 0.35, green: 0.3, blue: 0.45)
+            ctx.fill(Path(roundedRect: r, cornerRadius: 4), with: .color(base.opacity(sel ? 1 : 0.85)))
+            if sel { ctx.stroke(Path(roundedRect: r, cornerRadius: 4), with: .color(.white), lineWidth: 1.5) }
+            if step != nil || gr.status != .ready {
+                ctx.stroke(Path(roundedRect: r, cornerRadius: 4), with: .color(.white.opacity(0.6)), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+            }
             var inner = ctx
             inner.clip(to: Path(r.insetBy(dx: 4, dy: 0)))
-            inner.draw(Text("\(gr.kind.label): \(gr.text)").font(.system(size: 10, weight: .medium)).foregroundColor(.white),
+            let tag = step.map { " · \($0)…" } ?? (gr.status == .failed ? " · failed" : gr.status == .ready ? (gr.version > 1 ? " · v\(gr.version)" : "") : " · stopped")
+            inner.draw(Text(gr.label + tag).font(.system(size: 10, weight: .medium)).foregroundColor(.white),
                        at: CGPoint(x: r.minX + 5, y: r.midY), anchor: .leading)
         }
         // Dissolves (a bow-tie on the cut) and J/L cuts (the sound's own edge on A1).

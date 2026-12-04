@@ -18,10 +18,7 @@ final class EditorStore: ObservableObject {
     @Published var selectedClipID: String?
     @Published var selectedOverlayID: String?
     @Published var selectedGraphicID: String?
-    /// The graphics as Core Animation layers at the movie's size, played over the preview in sync.
-    @Published var graphicsLayer: CALayer?
-    @Published var renderSize = CGSize(width: 1920, height: 1080)
-    private var lastGraphicEdit: (id: String, at: Date)?
+    @Published var showNewGraphic = false
     @Published var selectedWords: ClosedRange<Int>?
     @Published var zoom: Double = 40          // timeline pixels per second
     @Published var exportProgress: Float?
@@ -83,6 +80,7 @@ final class EditorStore: ObservableObject {
         let name = urls.count == 1 ? first.deletingPathExtension().lastPathComponent : first.deletingLastPathComponent().lastPathComponent
         let stamp = ISO8601DateFormatter().string(from: Date()).prefix(16).replacingOccurrences(of: ":", with: "-")
         let dir = (Self.projectsRoot as NSString).appendingPathComponent("\(name) \(stamp)")
+        projectFile = nil
         projectDir = dir
         project = nil
         analyses = [:]
@@ -203,7 +201,8 @@ final class EditorStore: ObservableObject {
         guard var p = project, let dir = projectDir else { return }
         p.updatedAt = Date()
         project = p
-        let path = (dir as NSString).appendingPathComponent("project.json")
+        // Save back to the file that was opened (not always project.json).
+        let path = projectFile ?? (dir as NSString).appendingPathComponent("project.json")
         let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]; enc.dateEncodingStrategy = .iso8601
         do {
             try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
@@ -211,6 +210,8 @@ final class EditorStore: ObservableObject {
             UserDefaults.standard.set(path, forKey: "lastProject")
         } catch { errorMessage = "Could not save: \(error.localizedDescription)" }
     }
+    /// The project file in use; nil for a new import (saved as project.json in its folder).
+    var projectFile: String?
 
     func openProject(at path: String) {
         let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
@@ -222,10 +223,14 @@ final class EditorStore: ObservableObject {
         var a: [String: MediaAnalysis] = [:]
         for m in p.media { if let x = analyzer.loadAnalysis(m) { a[m.id] = x } }
         projectDir = dir
+        projectFile = path
         analyses = a
         project = p
         undoStack = []; redoStack = []
         chat = EditAgent.loadHistory(projectDir: dir)
+        // Designs that were running when the app last quit carry on.
+        let unfinished = p.graphics.filter { $0.isBusy }.map(\.id)
+        if !unfinished.isEmpty { DispatchQueue.main.async { self.runGraphicJobs(unfinished) } }
         status = "Opened \(p.name). \(aiSummary)"
         Task { await rebuildPlayer(keepTime: 0) }
     }
@@ -250,8 +255,6 @@ final class EditorStore: ObservableObject {
             item.audioMix = b.audioMix
             item.videoComposition = b.videoComposition
             player.replaceCurrentItem(with: item)
-            renderSize = b.renderSize
-            refreshGraphics()
             seek(min(t, max(0, p.duration - frame)))
             // The layer reports the new frame and clears the held one; this is only a backstop.
             let token = UUID()
@@ -432,61 +435,133 @@ final class EditorStore: ObservableObject {
         change("Marker added. ⌘Z to undo.") { q, _ in ProjectEditor.addMarker(&q, asset: c.assetId, source: loc.source, note: "Marker \(q.markers.count + 1)") }
     }
 
-    // MARK: - Graphics
-
-    func refreshGraphics() {
-        guard let p = project else { graphicsLayer = nil; return }
-        graphicsLayer = p.graphics.isEmpty ? nil : GraphicsRenderer.layer(p, size: renderSize)
-    }
+    // MARK: - Graphics (designed from scratch by the design agent, rendered with transparency)
 
     var selectedGraphic: Graphic? { project?.graphics.first { $0.id == selectedGraphicID } }
 
-    /// Graphics don't change the cut, so editing one only redraws the graphics (no new composition).
-    private func graphicsChange(_ message: String, undoStep: Bool = true, _ f: (inout Project) -> Void) {
+    /// Changes graphics without touching the cut. Undoable unless it's a job reporting back.
+    private func graphicsChange(_ message: String?, undoStep: Bool = true, rebuild: Bool = true, _ f: (inout Project) -> Void) {
         guard var p = project else { return }
         if undoStep { checkpoint() }
         f(&p)
         project = p
         save()
-        status = message
-        refreshGraphics()
+        if let message { status = message }
+        if rebuild { Task { await rebuildPlayer() } }
     }
 
-    func addGraphic(_ kind: Graphic.Kind) {
-        guard let p = project, let loc = p.locate(currentTime) else { return }
+    /// A new graphic at the playhead, designed from the editor's own description.
+    func newGraphic(brief: String, seconds: Double) {
+        let text = brief.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, let p = project, let loc = p.locate(currentTime) else { return }
         let c = p.clips[loc.index]
-        let text: String = switch kind {
-        case .title: "Title"
-        case .lowerThird: "Name"
-        case .callout: "Callout"
-        case .stat: "100%"
-        case .quote: "A line worth repeating"
-        }
-        let sub = kind == .lowerThird ? "Role" : kind == .stat ? "what it means" : ""
-        let g = Graphic(kind: kind, text: text, sub: sub, anchorAsset: c.assetId, anchorSource: loc.source, duration: 4)
-        graphicsChange("\(kind.label) added at the playhead. Edit it on the right; ⌘Z to undo.") { ProjectEditor.addGraphic(&$0, g) }
-        selectedGraphicID = g.id
-        selectedOverlayID = nil; selectedClipID = nil
+        let label = String(text.split(separator: "\n").first?.prefix(40) ?? "Graphic")
+        let g = Graphic(label: label, brief: text, anchorAsset: c.assetId, anchorSource: loc.source,
+                        duration: max(0.5, min(60, seconds, p.duration - currentTime)))
+        graphicsChange("Designing “\(label)”. It appears on the G lane when it's ready (a few minutes).", rebuild: false) { $0.graphics.append(g) }
+        selectedGraphicID = g.id; selectedOverlayID = nil; selectedClipID = nil
+        runGraphicJobs([g.id])
     }
 
-    /// Changes the selected graphic. Typing in a field coalesces into one undo step.
-    func editGraphic(_ f: @escaping (inout Graphic) -> Void) {
-        guard let id = selectedGraphicID else { return }
-        let fresh = lastGraphicEdit.map { $0.id != id || Date().timeIntervalSince($0.at) > 1.5 } ?? true
-        lastGraphicEdit = (id, Date())
-        graphicsChange("Graphic changed. ⌘Z to undo.", undoStep: fresh) { ProjectEditor.updateGraphic(&$0, id: id, f) }
+    /// Asks the designer to change the selected graphic.
+    func reviseSelectedGraphic(_ change: String, seconds: Double? = nil) {
+        guard let g = selectedGraphic else { return }
+        var text = change.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let s = seconds, abs(s - g.duration) > 0.05 {
+            text += (text.isEmpty ? "" : " ") + String(format: "Make it %.1f seconds long (retime the animation to fit).", s)
+        }
+        guard !text.isEmpty else { return }
+        graphicsChange("Changing “\(g.label)”…", rebuild: false) { p in
+            guard let i = p.graphics.firstIndex(where: { $0.id == g.id }) else { return }
+            if let s = seconds { p.graphics[i].duration = max(0.5, min(60, s)) }
+            p.graphics[i].pending = [p.graphics[i].pending, text].compactMap { $0 }.joined(separator: " Also: ")
+            p.graphics[i].status = .queued
+        }
+        runGraphicJobs([g.id])
+    }
+
+    func retryGraphic(_ id: String) {
+        graphicsChange(nil, undoStep: false, rebuild: false) { p in
+            if let i = p.graphics.firstIndex(where: { $0.id == id }) { p.graphics[i].status = .queued }
+        }
+        runGraphicJobs([id])
+    }
+
+    /// Switches a graphic to an earlier (or later) rendered version, without designing anything.
+    func useGraphicVersion(_ v: Int) {
+        guard let g = selectedGraphic, let dir = projectDir else { return }
+        let movie = GraphicStudio.folder(dir, g.id) + "/renders/v\(v).mov"
+        guard FileManager.default.fileExists(atPath: movie) else { status = "Version \(v)'s render is missing."; return }
+        graphicsChange("Using version \(v) of “\(g.label)”. ⌘Z to undo.") { p in
+            if let i = p.graphics.firstIndex(where: { $0.id == g.id }) {
+                p.graphics[i].version = v; p.graphics[i].movie = movie; p.graphics[i].status = .ready
+            }
+        }
     }
 
     func moveGraphic(_ id: String, to t: Double) {
         guard let p = project, let loc = p.locate(max(0, min(p.duration - 0.05, t))) else { return }
         let c = p.clips[loc.index]
-        graphicsChange("Moved graphic. ⌘Z to undo.") { ProjectEditor.updateGraphic(&$0, id: id) { $0.anchorAsset = c.assetId; $0.anchorSource = loc.source } }
+        graphicsChange("Moved graphic. ⌘Z to undo.") { p in
+            if let i = p.graphics.firstIndex(where: { $0.id == id }) { p.graphics[i].anchorAsset = c.assetId; p.graphics[i].anchorSource = loc.source }
+        }
     }
 
     func removeSelectedGraphic() {
         guard let id = selectedGraphicID else { return }
         selectedGraphicID = nil
-        graphicsChange("Removed graphic. ⌘Z to undo.") { ProjectEditor.removeGraphic(&$0, id: id) }
+        graphicsChange("Removed graphic. ⌘Z to undo.") { $0.graphics.removeAll { $0.id == id } }
+    }
+
+    func revealGraphicFiles() {
+        guard let g = selectedGraphic, let dir = projectDir else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: GraphicStudio.folder(dir, g.id) + "/index.html")])
+    }
+
+    /// Graphics being designed now, and the step each is on.
+    @Published var graphicSteps: [String: String] = [:]
+
+    /// Runs design jobs in the background, one at a time per graphic; the project updates when each lands.
+    func runGraphicJobs(_ ids: [String]) {
+        guard let dir = projectDir else { return }
+        for id in ids where graphicSteps[id] == nil {
+            guard let g = project?.graphics.first(where: { $0.id == id }), let snapshot = project else { continue }
+            graphicSteps[id] = "Starting"
+            let an = analyses, started = Date()
+            Task.detached { [weak self] in
+                var result = g
+                do {
+                    result = try await GraphicStudio.design(g, project: snapshot, analyses: an, projectDir: dir) { step in
+                        Task { @MainActor in self?.graphicSteps[id] = step }
+                    }
+                } catch {
+                    result.status = .failed
+                    result.message = error.localizedDescription
+                }
+                await MainActor.run {
+                    guard let self else { return }
+                    self.graphicSteps[id] = nil
+                    // The editor may have moved or changed it meanwhile: keep their placement, take the new render.
+                    self.graphicsChange(nil, undoStep: false) { p in
+                        guard let i = p.graphics.firstIndex(where: { $0.id == id }) else { return }
+                        let laterChange = p.graphics[i].pending != nil && p.graphics[i].pending != g.pending
+                        p.graphics[i].status = result.status
+                        p.graphics[i].message = result.message
+                        if result.status == .ready {
+                            p.graphics[i].version = result.version; p.graphics[i].movie = result.movie
+                            p.graphics[i].revisions = result.revisions; p.graphics[i].duration = result.duration
+                            p.graphics[i].pending = laterChange ? p.graphics[i].pending : nil
+                        }
+                        if laterChange { p.graphics[i].status = .queued }
+                    }
+                    let mins = Int(Date().timeIntervalSince(started) / 60), secs = Int(Date().timeIntervalSince(started)) % 60
+                    self.status = result.status == .ready
+                        ? "Graphic “\(result.label)” is ready (\(mins)m \(secs)s)."
+                        : "Graphic “\(result.label)” failed: \(result.message ?? "unknown error")"
+                    if let g2 = self.project?.graphics.first(where: { $0.id == id }), g2.status == .queued { self.runGraphicJobs([id]) }
+                }
+            }
+        }
     }
 
     func deleteSelectedClip() {
@@ -767,6 +842,7 @@ final class EditorStore: ObservableObject {
         turn.previewAt = out.previewAt
         turn.previewAsset = out.previewAsset
         afterEdit(out.applied.count == 1 ? out.applied[0] + ". ⌘Z to undo." : "\(out.applied.count) changes. ⌘Z undoes them all.")
+        runGraphicJobs(out.graphicJobs)
         if let s = out.previewAt, let a = out.previewAsset { player.pause(); seek(max(0, playPoint(asset: a, source: s) - 2)) }
     }
 

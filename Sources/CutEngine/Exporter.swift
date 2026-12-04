@@ -67,7 +67,7 @@ public enum CompositionBuilder {
         return out
     }
 
-    public static func build(_ project: Project, compositeAlways: Bool = false) async throws -> Built {
+    public static func build(_ project: Project) async throws -> Built {
         let comp = AVMutableComposition()
         func track(_ t: AVMediaType) throws -> AVMutableCompositionTrack {
             guard let x = comp.addMutableTrack(withMediaType: t, preferredTrackID: kCMPersistentTrackID_Invalid) else {
@@ -104,7 +104,7 @@ public enum CompositionBuilder {
             frameDuration = CMTime(value: CMTimeValue(first.fpsDen), timescale: CMTimeScale(first.fpsNum))
         }
         // Each layer: which track, its time range on the timeline and the transform that fits it to the frame.
-        struct Layer { var track: AVMutableCompositionTrack; var from: Double; var to: Double; var tf: CGAffineTransform; var fadeOut: Double; var top: Bool }
+        struct Layer { var track: AVMutableCompositionTrack; var from: Double; var to: Double; var tf: CGAffineTransform; var fadeOut: Double; var top: Bool; var z = 0 }
         var layers: [Layer] = []
         func fit(_ tf: CGAffineTransform, _ size: CGSize) -> CGAffineTransform {
             let r = CGRect(origin: .zero, size: size).applying(tf)
@@ -143,12 +143,29 @@ public enum CompositionBuilder {
             guard len > 0.04 else { continue }
             if let srcV {
                 try? oTrack.insertTimeRange(CMTimeRange(start: ct(o.srcIn), duration: ct(len)), of: srcV, at: ct(start))
-                layers.append(Layer(track: oTrack, from: start, to: start + len, tf: fit(tf, size), fadeOut: 0, top: true))
+                layers.append(Layer(track: oTrack, from: start, to: start + len, tf: fit(tf, size), fadeOut: 0, top: true, z: 1))
             }
             if let srcA, o.volume > 0 {
                 try? oaTrack.insertTimeRange(CMTimeRange(start: ct(o.srcIn), duration: ct(len)), of: srcA, at: ct(start))
                 oaParams.setVolume(o.volume, at: ct(start))
             }
+        }
+        // Graphics: rendered with transparency, on top of everything; overlapping ones get tracks of their own.
+        var gTracks: [(track: AVMutableCompositionTrack, end: Double)] = []
+        for (g, start) in project.placedGraphics.sorted(by: { $0.start < $1.start }) {
+            guard g.status == .ready, let path = g.movie, FileManager.default.fileExists(atPath: path) else { continue }
+            let av = AVURLAsset(url: URL(fileURLWithPath: path))
+            guard let srcV = try await av.loadTracks(withMediaType: .video).first else { continue }
+            sources.append(av)
+            let movieLen = try await av.load(.duration).seconds
+            let len = min(g.duration, movieLen, total - start)
+            guard len > 0.04 else { continue }
+            let lane: Int
+            if let i = gTracks.firstIndex(where: { $0.end <= start + 1e-6 }) { lane = i } else { gTracks.append((try track(.video), 0)); lane = gTracks.count - 1 }
+            try gTracks[lane].track.insertTimeRange(CMTimeRange(start: .zero, duration: ct(len)), of: srcV, at: ct(start))
+            gTracks[lane].end = start + len
+            let size = try await srcV.load(.naturalSize)
+            layers.append(Layer(track: gTracks[lane].track, from: start, to: start + len, tf: fit(.identity, size), fadeOut: 0, top: true, z: 2 + lane))
         }
         // Instructions: split the timeline at every layer edge; in each stretch, B-roll on top, then the
         // outgoing shot of a dissolve (fading out), then the incoming one.
@@ -159,15 +176,12 @@ public enum CompositionBuilder {
         for (a, b) in zip(cuts, cuts.dropFirst()) where b - a > 1e-4 {
             let mid = (a + b) / 2
             let here = layers.filter { $0.from <= mid && $0.to > mid }
-                .sorted { x, y in x.top != y.top ? x.top : x.from < y.from }   // top first, then the earlier (outgoing) shot
+                .sorted { x, y in x.z != y.z ? x.z > y.z : x.from < y.from }   // top first, then the earlier (outgoing) shot
             let ins = AVMutableVideoCompositionInstruction()
             ins.timeRange = CMTimeRange(start: ct(a), end: ct(b))
             ins.layerInstructions = here.map { l in
                 let li = AVMutableVideoCompositionLayerInstruction(assetTrack: l.track)
                 li.setTransform(l.tf, at: ct(a))
-                // A lone untouched shot is passed straight through as the camera's own frame, which the
-                // Core Animation burn-in draws as white. A 0.1% opacity change makes it composite normally.
-                if compositeAlways { li.setOpacity(0.999, at: ct(a)) }
                 if !l.top, l.fadeOut > 0, here.filter({ !$0.top }).count > 1, l.to - l.fadeOut <= a + 1e-6 {
                     let s0 = l.to - l.fadeOut
                     let o0 = Float(1 - (a - s0) / l.fadeOut), o1 = Float(1 - (b - s0) / l.fadeOut)
@@ -209,22 +223,13 @@ public enum Exporter {
 
     /// Renders the timeline at the source's own resolution and frame rate.
     public static func exportMovie(_ project: Project, to path: String, preset: Preset, progress: @escaping (Float) -> Void) async throws {
-        let built = try await CompositionBuilder.build(project, compositeAlways: !project.placedGraphics.isEmpty)
+        let built = try await CompositionBuilder.build(project)
         let url = URL(fileURLWithPath: path)
         try? FileManager.default.removeItem(at: url)
         guard let session = AVAssetExportSession(asset: built.composition, presetName: preset.avPreset) else {
             throw EngineError.other("This Mac can't export with \(preset.label)")
         }
         session.audioMix = built.audioMix
-        if let vc = built.videoComposition, !project.placedGraphics.isEmpty {
-            // Graphics are burnt in by Core Animation, from the same layers the preview plays.
-            let size = vc.renderSize
-            let parent = CALayer(), video = CALayer()
-            parent.frame = CGRect(origin: .zero, size: size); video.frame = parent.frame
-            parent.addSublayer(video)
-            parent.addSublayer(GraphicsRenderer.layer(project, size: size))
-            vc.animationTool = AVVideoCompositionCoreAnimationTool(postProcessingAsVideoLayer: video, in: parent)
-        }
         session.videoComposition = built.videoComposition
         session.outputURL = url
         session.outputFileType = .mov
@@ -314,19 +319,26 @@ public enum Exporter {
                  "marked_range": ["OTIO_SCHEMA": "TimeRange.1", "start_time": rt((at * rate0).rounded(), rate0), "duration": rt(0, rate0)]]
             }
         }
-        // Graphics don't travel in OTIO; a ranged marker shows where each one goes and what it says.
-        markers += project.placedGraphics.map { g, at in
-            let note = "\(g.kind.label): \(g.text)" + (g.sub.isEmpty ? "" : " / \(g.sub)")
-            return ["OTIO_SCHEMA": "Marker.2", "name": note, "color": "YELLOW", "comment": note, "metadata": [:] as [String: Any],
-                    "marked_range": ["OTIO_SCHEMA": "TimeRange.1", "start_time": rt((at * rate0).rounded(), rate0),
-                                     "duration": rt((min(g.duration, project.duration - at) * rate0).rounded(), rate0)]]
+        // V3+: graphics as their ProRes 4444 renders (transparent), so Resolve and Premiere get the real thing.
+        var gLanes: [(items: [[String: Any]], end: Double)] = []
+        for (g, start) in project.placedGraphics.sorted(by: { $0.start < $1.start }) {
+            guard g.status == .ready, let path = g.movie else { continue }
+            let len = min(g.duration, project.duration - start)
+            let a = MediaAsset(id: g.id, path: path, duration: g.duration, fpsNum: GraphicStudio.fps, fpsDen: 1,
+                               width: Int(project.graphicSize.width), height: Int(project.graphicSize.height),
+                               hasAudio: false, startTimecodeFrames: nil, startTimecode: nil)
+            let lane = gLanes.firstIndex { $0.end <= start + 1e-6 } ?? { gLanes.append(([], 0)); return gLanes.count - 1 }()
+            if start > gLanes[lane].end { gLanes[lane].items.append(gap(start - gLanes[lane].end)) }
+            gLanes[lane].items.append(clipItem(a, name: g.label, from: 0, length: len, id: g.id))
+            gLanes[lane].end = start + len
         }
         func track(_ name: String, _ kind: String, _ children: [[String: Any]], markers: [[String: Any]] = []) -> [String: Any] {
             ["OTIO_SCHEMA": "Track.1", "name": name, "kind": kind, "children": children,
              "effects": [] as [Any], "markers": markers, "enabled": true, "metadata": [:] as [String: Any], "source_range": NSNull()]
         }
         var tracks = [track("V1", "Video", v1, markers: markers)]
-        if !v2.isEmpty { tracks.append(track("V2", "Video", v2)) }
+        if !v2.isEmpty || !gLanes.isEmpty { tracks.append(track("V2", "Video", v2.isEmpty ? [gap(0.04)] : v2)) }
+        for (i, l) in gLanes.enumerated() { tracks.append(track("V\(3 + i) Graphics", "Video", l.items)) }
         tracks.append(track("A1", "Audio", a1))
         let timeline: [String: Any] = [
             "OTIO_SCHEMA": "Timeline.1",

@@ -153,21 +153,47 @@ signing it off on real footage.
 - The .otio hasn't been opened in Resolve/Premiere yet; check it before relying on it.
 - B-roll is placed full-frame (scaled to fit); no picture-in-picture or position controls.
 
-### Stage 6 done: original graphics
-- Five graphic kinds, drawn natively (Core Animation): **title**, **lower third**, **callout**, **stat** (the number counts up, keeping "$", "%", decimals and commas), **quote** (darkens the frame behind it).
-- Each has a place (9 positions), a motion (fade, rise, slide, pop, wipe), a length and an accent colour; all start from the project's **brand** (font, text colour, accent; default Avenir Next, white, #F5B700).
-- Pinned to a moment of the footage like B-roll, so they move with the edit. New **G lane** above V2: click to select, drag to move, ⌫ to remove. Selecting one opens an editor at the top of the side panel (kind, text, second line, place, motion, length, accent).
-- Timeline ▸ Add Graphic at Playhead ▸ (kind). Ask: "lower third for Raphae, host of OSPOD when he first talks", "put 100% commitment up as a stat", "make g2 slide in from the right", "brand font Futura, accent #E63946".
-- The same layers play over the preview (in sync with the player) and are burnt into the export, so what you see is what renders.
-- The .otio gets a yellow ranged marker per graphic (kind and text), since OTIO can't carry them.
-- Fixed on the way: with graphics on, Apple's burn-in drew untouched shots as white; shots are now always composited when graphics are present.
-- 2 new tests (35 in total).
+### Stage 6 done: original graphics (redone — designed from scratch, no templates)
+The first version used five fixed layouts with settings. The owner rejected that, rightly: the point was graphics
+made from scratch for each request, able to copy any creator's style. Rebuilt:
+- **A design agent per graphic.** Claude Code runs in the graphic's own folder with the HyperFrames skills
+  (contract, motion, overlays, 450-block registry) and writes the graphic as an HTML/CSS/SVG/GSAP composition —
+  anything a browser can draw: kinetic type hitting the spoken words, pop-ups, counters, charts, maps, arrows,
+  full-frame cards, any creator's look.
+- **It sees what it designs over.** The brief carries the exact words said underneath with their times, the house
+  style, and stills plus the clip of the real footage. `review.sh` renders a draft and lays it over the footage at
+  six moments; the agent looks at that contact sheet and fixes what's wrong (1–4 rounds).
+- **Gates before it lands:** `hyperframes check` must pass (one automatic fix pass if not); the final render must be
+  ProRes 4444 *with* transparency, the right length, and not empty.
+- **Real layers.** The transparent render goes on its own video track above B-roll, so the preview and the export
+  play exactly the same pixels; overlapping graphics get tracks of their own. The .otio carries them as clips on
+  V3+ (transparent ProRes), so Resolve/Premiere get the real graphics.
+- **Editable afterwards.** Ask ("make g1 bigger and red", "slower in", "say X instead", "make it 6 s") or type a
+  change in the graphic panel; the agent changes the existing design rather than starting over. Every render is a
+  git-tagged version in the graphic's folder; switch versions from the panel; ⌘Z works as everywhere else. The
+  folder is a normal HyperFrames project, so it can also be opened and edited in the HyperFrames desktop app.
+- **App:** Timeline ▸ New Graphic at Playhead… (⌘G) — describe it in your own words. The G lane shows each graphic
+  with its live step (designing, reviewing it over the footage, rendering…), failures in red with Try Again.
+  Designs left running when the app quit carry on when the project opens. Graphics pinned to the story move with
+  the edit.
+- **House style** (font, colours, style notes, logo) is set by asking and goes into every brief.
+- Tested for real on the OS Pod footage: a MrBeast-style "100 PERCENT / THERE'S NO SHORTCUT" pop-up (words land on
+  the spoken words; 2 min 42 s), two changes by asking (red + starburst; a polish pass so no word touches another
+  on any frame), and a Nico-style typed-on episode title made from inside the app with ⌘G.
+- Fixed on the way: review frames were grabbed inexactly (showed blank frames, hid word collisions) — now one exact
+  pass, and the designer must check every entrance and exit frame by frame; the app saved to project.json even
+  when another project file was opened — it now saves to the file it opened.
+- Fixed on the way: the Ask model trusted chat history over the project ("it's already on") — the project state
+  is now stated as the truth.
+- 4 graphics tests (37 in total).
 
 **Not done / gaps**
-- Graphics are designed from a set of five layouts with parameters, not freely generated designs per request (the HyperFrames/HTML route). That route needs a headless browser renderer and alpha video; worth adding later for one-off designs.
-- No alpha (ProRes 4444) export of graphics for Resolve/Premiere yet; they only exist burnt into the movie.
-- Only the brand's font family; no logo, image or per-graphic font.
-- Long text wraps but isn't shrunk to fit; very long lower thirds get wide.
+- Each graphic takes minutes (design agent + review renders + final render), not seconds.
+- Uses the editor's Claude plan for the design agent: heavier usage per graphic than an Ask edit.
+- Needs Node, ffmpeg, Chrome (HyperFrames downloads it) and internet (GSAP from a CDN, npx).
+- Moving a graphic to a moment with different speech doesn't re-time it to the new words (ask for a change).
+- "Copy this creator's style" works from the designer's own knowledge and the brief; analysing a real reference
+  video and matching it is Stage 8.
 
 ### Stage 7 plan (next): sound and captions
 1. Music bed with ducking under speech; broadcast loudness (−14/−16 LUFS) on export.
@@ -189,4 +215,5 @@ signing it off on real footage.
 | Stage 4 | ~18 min | 16% (28→44%) | 2% (17→19%) |
 | Stage 4 fixes | ~15 min of work (plus an SSD disconnect) | 4% (44→48%) | 1% (19→20%) |
 | Stage 5 | ~10 min | 10% (48→58%) | 1% (20→21%) |
-| Stage 6 | ~10 min | 8% (58→66%) | 1% (21→22%) |
+| Stage 6 (templates, rejected) | ~10 min | 8% (58→66%) | 1% (21→22%) |
+| Stage 6 redo (from scratch) | ~25 min build + 3 real designs (~2.5 min each) | 28% (66→94%) | 4% (22→26%) |

@@ -7,7 +7,7 @@ import Foundation
 func runChat(_ args: [String]) {
     func opt(_ n: String) -> String? { args.firstIndex(of: n).flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } }
     guard args.count >= 4 else { print("usage: boe chat <project.json> \"request\" [--select A-B] [--at s]"); exit(2) }
-    let path = args[2], request = args[3]
+    let path = URL(fileURLWithPath: args[2]).standardizedFileURL.path, request = args[3]
     let dir = (path as NSString).deletingLastPathComponent
     let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
     let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]; enc.dateEncodingStrategy = .iso8601
@@ -54,6 +54,7 @@ func runChat(_ args: [String]) {
     var turn = EditAgent.Turn(role: "editor", text: answer.reply)
     turn.mode = answer.mode
     let before = project.duration
+    var jobs: [String] = []
     print(String(format: "[%@ · %.1fs · mode %@]", answer.provider, secs, answer.mode))
     print("REPLY  \(answer.reply)")
     if answer.mode == "apply" {
@@ -69,6 +70,7 @@ func runChat(_ args: [String]) {
             undoStack.append(project)
             project = out.project
             turn.applied = out.applied
+            jobs = out.graphicJobs
         }
         if let s = out.seekWord { print("SEEK   word \(s) “\(StoryWords(project, analyses).entries[s].word.text)”") }
         for r in out.rejected { print("SKIPPED \(r)") }
@@ -92,6 +94,30 @@ func runChat(_ args: [String]) {
     }
     history.append(turn)
     if opt("--ops") == nil { EditAgent.saveHistory(history, projectDir: dir) }
+    if !jobs.isEmpty { try? enc.encode(project).write(to: URL(fileURLWithPath: path)) }
+    for id in jobs {
+        // Graphics are designed one after another; each takes minutes (design agent, review, render).
+        guard let g = project.graphics.first(where: { $0.id == id }) else { continue }
+        let t = Date(), sema = DispatchSemaphore(value: 0)
+        var result: Graphic = g
+        let snapshot = project
+        Task {
+            do {
+                result = try await GraphicStudio.design(g, project: snapshot, analyses: analyses, projectDir: dir) { step in
+                    print(String(format: "  [%3.0fs] %@: %@", Date().timeIntervalSince(t), g.label, step)); fflush(stdout)
+                }
+            } catch {
+                result.status = .failed
+                result.message = error.localizedDescription
+            }
+            sema.signal()
+        }
+        sema.wait()
+        if let i = project.graphics.firstIndex(where: { $0.id == id }) { project.graphics[i] = result }
+        print(String(format: "GRAPHIC %@ %@ in %.0fs: %@", result.label, result.status.rawValue, Date().timeIntervalSince(t), result.message ?? ""))
+        if let m = result.movie { print("        \(m)") }
+        try? enc.encode(project).write(to: URL(fileURLWithPath: path))
+    }
     if let out = opt("--export") {
         // Renders the edit (movie + OTIO) to check what the timeline really plays.
         let sema = DispatchSemaphore(value: 0)

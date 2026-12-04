@@ -62,9 +62,8 @@ struct BangOnEditorApp: App {
                 Divider()
                 Button("Add Marker  (M)") { store.addMarkerHere() }
                 Divider()
-                Menu("Add Graphic at Playhead") {
-                    ForEach(Graphic.Kind.allCases, id: \.self) { k in Button(k.label) { store.addGraphic(k) } }
-                }.disabled(store.project == nil)
+                Button("New Graphic at Playhead…") { store.showNewGraphic = true }
+                    .keyboardShortcut("g", modifiers: [.command]).disabled(store.project == nil)
                 Button("Remove Selected Graphic  (⌫)") { store.removeSelectedGraphic() }.disabled(store.selectedGraphicID == nil)
             }
             CommandMenu("Export") {
@@ -86,7 +85,7 @@ struct ContentView: View {
             Divider()
             HSplitView {
                 VStack(spacing: 0) {
-                    PlayerView(player: store.player, graphics: store.graphicsLayer, renderSize: store.renderSize, onReady: { store.holdFrame = nil })
+                    PlayerView(player: store.player, onReady: { store.holdFrame = nil })
                         .background(Color.black)
                         .overlay {
                             if let img = store.holdFrame {
@@ -96,6 +95,7 @@ struct ContentView: View {
                             }
                         }
                         .overlay { if store.project == nil { emptyState } }
+                        .sheet(isPresented: $store.showNewGraphic) { NewGraphicSheet(store: store) }
                     transport
                 }
                 .frame(minWidth: 640)
@@ -208,36 +208,17 @@ struct ContentView: View {
 /// AVPlayerLayer in a plain view: frame-accurate, no built-in controls.
 struct PlayerView: NSViewRepresentable {
     let player: AVPlayer
-    var graphics: CALayer?
-    var renderSize: CGSize
     var onReady: () -> Void = {}
 
     final class LayerView: NSView {
         let playerLayer = AVPlayerLayer()
         var observation: NSKeyValueObservation?
-        /// Graphics ride on the player's clock, drawn at movie size and scaled onto the picture.
-        let sync = AVSynchronizedLayer()
-        var graphics: CALayer?
-        var renderSize = CGSize(width: 1920, height: 1080)
-        override func layout() { super.layout(); place() }
-        func place() {
-            CATransaction.begin(); CATransaction.setDisableActions(true)
-            let r = playerLayer.videoRect.isEmpty ? bounds : playerLayer.videoRect
-            sync.frame = r
-            if let g = graphics {
-                g.anchorPoint = .zero; g.position = .zero
-                g.bounds = CGRect(origin: .zero, size: renderSize)
-                g.setAffineTransform(CGAffineTransform(scaleX: r.width / renderSize.width, y: r.height / renderSize.height))
-            }
-            CATransaction.commit()
-        }
         override init(frame: NSRect) {
             super.init(frame: frame)
             playerLayer.videoGravity = .resizeAspect
             playerLayer.backgroundColor = NSColor.black.cgColor
             layer = playerLayer
             wantsLayer = true
-            playerLayer.addSublayer(sync)
         }
         required init?(coder: NSCoder) { fatalError() }
     }
@@ -251,15 +232,5 @@ struct PlayerView: NSViewRepresentable {
         }
         return v
     }
-    func updateNSView(_ v: LayerView, context: Context) {
-        if v.sync.playerItem !== player.currentItem { v.sync.playerItem = player.currentItem }
-        if v.graphics !== graphics || v.renderSize != renderSize {
-            v.graphics?.removeFromSuperlayer()
-            v.graphics = graphics
-            v.renderSize = renderSize
-            if let g = graphics { v.sync.addSublayer(g) }
-        }
-        v.place()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { v.place() }   // videoRect settles once the item loads
-    }
+    func updateNSView(_ v: LayerView, context: Context) {}
 }
