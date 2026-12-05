@@ -1,3 +1,4 @@
+import AppKit
 import AVFoundation
 import CoreImage
 import Foundation
@@ -135,6 +136,55 @@ public final class GradedInstruction: AVMutableVideoCompositionInstruction, @unc
     public var grade = ColorGrade()
     /// Track → camera asset id, for the layers that get the grade.
     public var graded: [CMPersistentTrackID: String] = [:]
+    /// Subtitles burned in on top (export only; the preview draws its own).
+    public var burn: SubtitleBurn?
+}
+
+/// Subtitles drawn into the frame by the compositor: each cue rendered once as an image and laid on top.
+public final class SubtitleBurn: @unchecked Sendable {
+    let cues: [Captions.Cue]
+    let style: Subtitles
+    let size: CGSize
+    var images: [Int: CIImage] = [:]
+    let lock = NSLock()
+
+    public init(cues: [Captions.Cue], style: Subtitles, renderSize: CGSize) {
+        self.cues = cues.sorted { $0.start < $1.start }; self.style = style; self.size = renderSize
+    }
+
+    /// The cue on screen at t, positioned in the frame (Core Image coordinates, origin bottom left).
+    func image(at t: Double) -> CIImage? {
+        guard let i = cues.lastIndex(where: { $0.start <= t }), t < cues[i].end else { return nil }
+        lock.lock(); defer { lock.unlock() }
+        if let img = images[i] { return img }
+        let img = render(cues[i].text)
+        images[i] = img
+        return img
+    }
+
+    func render(_ text: String) -> CIImage? {
+        let font = Subtitles.font(size.height, size: style.size)
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.85)
+        shadow.shadowBlurRadius = max(2, font.pointSize * 0.12) * 2
+        shadow.shadowOffset = CGSize(width: 0, height: -max(1, font.pointSize * 0.04))
+        let para = NSMutableParagraphStyle()
+        para.alignment = .center
+        let str = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: NSColor.white, .shadow: shadow, .paragraphStyle: para])
+        let width = size.width * 0.8
+        let box = str.boundingRect(with: CGSize(width: width, height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin, .usesFontLeading])
+        let pad = font.pointSize * 0.5
+        let w = Int(width + pad * 2), h = Int(ceil(box.height) + pad * 2)
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        str.draw(with: CGRect(x: pad, y: pad, width: width, height: ceil(box.height)), options: [.usesLineFragmentOrigin, .usesFontLeading])
+        NSGraphicsContext.restoreGraphicsState()
+        guard let cg = ctx.makeImage() else { return nil }
+        // The text's bottom sits style.bottom of the frame height above the frame's bottom.
+        return CIImage(cgImage: cg).transformed(by: CGAffineTransform(translationX: (size.width - CGFloat(w)) / 2, y: size.height * style.bottom - pad))
+    }
 }
 
 /// Draws each frame like AVFoundation's own compositor (layer transforms and opacity ramps, top layer first)
@@ -177,6 +227,7 @@ public final class GradingCompositor: NSObject, AVVideoCompositing {
                 }
                 frame = img.composited(over: frame)
             }
+            if let burn = (ins as? GradedInstruction)?.burn, let sub = burn.image(at: t.seconds) { frame = sub.composited(over: frame) }
         }
         Self.context.render(frame.cropped(to: CGRect(origin: .zero, size: size)), to: out, bounds: CGRect(origin: .zero, size: size),
                             colorSpace: CGColorSpace(name: CGColorSpace.sRGB))

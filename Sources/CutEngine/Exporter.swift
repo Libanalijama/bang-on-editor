@@ -72,7 +72,7 @@ public enum CompositionBuilder {
     /// With `proxies`, picture comes from the light proxy files where there are some (sound always from the originals).
     /// With `liveGraphics`, graphics drawn live by the editor (from their own files) are left out of the picture.
     public static func build(_ project: Project, speech: [ClosedRange<Double>] = [], proxies: Bool = false,
-                             liveGraphics: Set<String> = []) async throws -> Built {
+                             liveGraphics: Set<String> = [], burn: SubtitleBurn? = nil) async throws -> Built {
         let comp = AVMutableComposition()
         func track(_ t: AVMediaType) throws -> AVMutableCompositionTrack {
             guard let x = comp.addMutableTrack(withMediaType: t, preferredTrackID: kCMPersistentTrackID_Invalid) else {
@@ -224,7 +224,8 @@ public enum CompositionBuilder {
         }
         let cuts = edges.filter { $0 >= 0 && $0 <= total }.sorted()
         var instructions: [AVMutableVideoCompositionInstruction] = []
-        let grading = project.grade.isActive
+        // The editor's own compositor grades the footage and burns in subtitles; otherwise AVFoundation's.
+        let grading = project.grade.isActive || burn != nil
         for (a, b) in zip(cuts, cuts.dropFirst()) where b - a > 1e-4 {
             let mid = (a + b) / 2
             let here = layers.filter { $0.from <= mid && $0.to > mid }
@@ -233,7 +234,8 @@ public enum CompositionBuilder {
             if grading {
                 let g = GradedInstruction()
                 g.grade = project.grade
-                for l in here where l.z == 0 { if let id = l.asset { g.graded[l.track.trackID] = id } }
+                g.burn = burn
+                if project.grade.isActive { for l in here where l.z == 0 { if let id = l.asset { g.graded[l.track.trackID] = id } } }
                 ins = g
             } else { ins = AVMutableVideoCompositionInstruction() }
             ins.timeRange = CMTimeRange(start: ct(a), end: ct(b))
@@ -294,21 +296,14 @@ public enum Exporter {
     public static func exportMovie(_ project: Project, to path: String, preset: Preset, speech: [ClosedRange<Double>] = [],
                                    subtitles cues: [Captions.Cue] = [],
                                    progress: @escaping (Float) -> Void) async throws -> String? {
-        let built = try await CompositionBuilder.build(project, speech: speech)
-        // Plain subtitles are burned in by Core Animation over the finished picture.
-        var vc = built.videoComposition
+        // Plain subtitles are drawn into the frame by the compositor (Core Animation burn-in turns frames white here).
+        var burn: SubtitleBurn?
         if let style = project.subtitles, !cues.isEmpty {
-            let v = vc ?? AVMutableVideoComposition(propertiesOf: built.composition)
-            v.renderSize = built.renderSize
-            v.frameDuration = built.frameDuration
-            let parent = CALayer(), video = CALayer()
-            parent.frame = CGRect(origin: .zero, size: built.renderSize)
-            video.frame = parent.frame
-            parent.addSublayer(video)
-            parent.addSublayer(Subtitles.layer(cues, style: style, renderSize: built.renderSize))
-            v.animationTool = AVVideoCompositionCoreAnimationTool(postProcessingAsVideoLayer: video, in: parent)
-            vc = v
+            let size = try await CompositionBuilder.build(project).renderSize
+            burn = SubtitleBurn(cues: cues, style: style, renderSize: size)
         }
+        let built = try await CompositionBuilder.build(project, speech: speech, burn: burn)
+        let vc = built.videoComposition
         let url = URL(fileURLWithPath: path)
         try? FileManager.default.removeItem(at: url)
         try await ExportQueue.run(progress: progress) {
