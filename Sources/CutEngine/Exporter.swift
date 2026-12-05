@@ -278,30 +278,18 @@ public enum Exporter {
         let built = try await CompositionBuilder.build(project, speech: speech)
         let url = URL(fileURLWithPath: path)
         try? FileManager.default.removeItem(at: url)
-        guard let session = AVAssetExportSession(asset: built.composition, presetName: preset.avPreset) else {
-            throw EngineError.other("This Mac can't export with \(preset.label)")
-        }
-        session.audioMix = built.audioMix
-        session.videoComposition = built.videoComposition
-        session.outputURL = url
-        session.outputFileType = .mov
-        session.shouldOptimizeForNetworkUse = false
-
-        let timer = Task {
-            while !Task.isCancelled {
-                progress(session.progress)
-                try? await Task.sleep(nanoseconds: 250_000_000)
+        try await ExportQueue.run(progress: progress) {
+            guard let session = AVAssetExportSession(asset: built.composition, presetName: preset.avPreset) else {
+                throw EngineError.other("This Mac can't export with \(preset.label)")
             }
+            session.audioMix = built.audioMix
+            session.videoComposition = built.videoComposition
+            session.outputURL = url
+            session.outputFileType = .mov
+            session.shouldOptimizeForNetworkUse = false
+            return session
         }
-        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
-            session.exportAsynchronously { c.resume() }
-        }
-        timer.cancel()
         withExtendedLifetime(built.sources) {}
-        progress(1)
-        if session.status != .completed {
-            throw EngineError.other("Export failed: \(session.error?.localizedDescription ?? "unknown error")")
-        }
         if let lufs = project.mix.loudness { return try Sound.normalize(path, lufs: lufs, truePeak: project.mix.truePeak) }
         return nil
     }

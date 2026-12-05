@@ -39,6 +39,9 @@ struct BangOnEditorApp: App {
                 Button("New Project from Clips…") { store.chooseImport() }.keyboardShortcut("i")
                 Button("Add Clips…") { store.chooseAdd() }.keyboardShortcut("i", modifiers: [.command, .shift]).disabled(store.project == nil)
                 Button("Open Project…") { store.chooseOpen() }.keyboardShortcut("o")
+                Divider()
+                Button("Project Versions…") { store.showVersions = true }.disabled(store.project == nil)
+                Toggle("Play from Proxies", isOn: $store.useProxies)
             }
             CommandGroup(replacing: .undoRedo) {
                 Button("Undo") { store.undo() }.keyboardShortcut("z").disabled(!store.canUndo)
@@ -69,6 +72,7 @@ struct BangOnEditorApp: App {
                 Button("Add Music at Playhead…") { store.chooseSound(.music) }.keyboardShortcut("m", modifiers: [.command, .shift])
                 Button("Add Sound Effect at Playhead…") { store.chooseSound(.sfx) }.keyboardShortcut("k", modifiers: [.command, .shift])
                 Button("Add Captions…") { store.showCaptions = true }.keyboardShortcut("c", modifiers: [.command, .shift])
+                Button("Match a Reference Video…") { store.chooseReference() }.disabled(store.project == nil || store.busy)
                 Button("Remove Selected Sound  (⌫)") { store.removeSelectedSound() }.disabled(store.selectedSoundID == nil)
             }
             CommandMenu("Export") {
@@ -105,6 +109,7 @@ struct ContentView: View {
                         .overlay { if store.project == nil { emptyState } }
                         .sheet(isPresented: $store.showNewGraphic) { NewGraphicSheet(store: store) }
                 .sheet(isPresented: $store.showCaptions) { CaptionsSheet(store: store) }
+                .sheet(isPresented: $store.showVersions) { VersionsSheet(store: store) }
                     transport
                 }
                 .frame(minWidth: 640)
@@ -194,6 +199,10 @@ struct ContentView: View {
             if let p = store.exportProgress { ProgressView(value: Double(p)).frame(width: 160) }
             Text(store.status).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             Spacer()
+            if let ps = store.proxyStatus {
+                ProgressView().controlSize(.mini)
+                Text(ps).font(.caption).foregroundStyle(.secondary)
+            }
             Text("Space play · J K L shuttle · ← → frame · ↑ ↓ edits · S split · ⌫ delete · ⌘Z undo")
                 .font(.caption2).foregroundStyle(.tertiary)
         }

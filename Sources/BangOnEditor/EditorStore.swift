@@ -20,6 +20,12 @@ final class EditorStore: ObservableObject {
     @Published var selectedGraphicID: String?
     @Published var showNewGraphic = false
     @Published var showCaptions = false
+    @Published var showVersions = false
+    /// Play big footage from light proxies (export always uses the originals).
+    @Published var useProxies = UserDefaults.standard.object(forKey: "useProxies") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(useProxies, forKey: "useProxies"); Task { await rebuildPlayer() } }
+    }
+    @Published var proxyStatus: String?
     @Published var selectedSoundID: String?
     /// Graphics whose words changed under them since they were designed.
     @Published var staleGraphics: Set<String> = []
@@ -117,18 +123,37 @@ final class EditorStore: ObservableObject {
             var failed: [String] = []
             // 1. Measure every new clip's sound (quick).
             var fresh: [String] = []
-            for (k, url) in urls.enumerated() {
-                let label = urls.count > 1 ? "Clip \(k + 1) of \(urls.count) (\(url.lastPathComponent)): " : ""
-                analyzer.progress = { stage in Task { @MainActor in self.status = label + stage.rawValue + "…" } }
-                do {
-                    let out = try await analyzer.analyze(path: url.path, pacing: pacing, transcribe: false)
+            if let p = self.project, let dir = self.projectDir { ProjectFiles.snapshot(p, path: self.projectFile ?? dir + "/project.json", force: true) }
+            // Several clips at once (sound measuring is light); results join in the order they were chosen.
+            var measured = 0
+            let results: [(Int, Result<Analyzer.Output, Error>)] = await withTaskGroup(of: (Int, Result<Analyzer.Output, Error>).self) { group in
+                var it = urls.enumerated().makeIterator()
+                func next() {
+                    guard let (k, url) = it.next() else { return }
+                    group.addTask {
+                        let a = Analyzer(projectDir: dir)
+                        do { return (k, .success(try await a.analyze(path: url.path, pacing: pacing, transcribe: false))) }
+                        catch { return (k, .failure(error)) }
+                    }
+                }
+                for _ in 0..<4 { next() }
+                var out: [(Int, Result<Analyzer.Output, Error>)] = []
+                for await r in group {
+                    out.append(r); measured += 1
+                    self.status = "Measuring the sound: \(measured) of \(urls.count) clips…"
+                    next()
+                }
+                return out.sorted { $0.0 < $1.0 }
+            }
+            for (k, r) in results {
+                switch r {
+                case .success(let out):
                     var p = self.project ?? Project(name: name, media: [], clips: [], removed: [], pacing: pacing)
                     if !p.media.contains(where: { $0.id == out.asset.id }) { p.media.append(out.asset) }
                     self.analyses[out.asset.id] = out.analysis
                     self.project = p
                     fresh.append(out.asset.id)
-                } catch {
-                    failed.append("\(url.lastPathComponent): \(error.localizedDescription)")
+                case .failure(let e): failed.append("\(urls[k].lastPathComponent): \(e.localizedDescription)")
                 }
             }
             // 2. Cameras that filmed the same moment become one multicam (synced by their sound).
@@ -143,11 +168,32 @@ final class EditorStore: ObservableObject {
             let todo = (self.project?.media ?? []).filter { m in
                 self.project?.group(of: m.id).map { $0.audio == m.id } ?? true
             }.filter { self.analyses[$0.id]?.transcribed == false || fresh.contains($0.id) }
-            for (k, m) in todo.enumerated() {
-                let label = todo.count > 1 ? "Clip \(k + 1) of \(todo.count) (\(m.fileName)): " : ""
-                analyzer.progress = { stage in Task { @MainActor in self.status = label + stage.rawValue + "…" } }
+            // Two transcriptions at once (Whisper is heavy); each clip joins the edit as soon as it's done.
+            var heard = 0
+            let stream = AsyncStream<(MediaAsset, Result<Analyzer.Output, Error>)> { cont in
+                Task.detached {
+                    await withTaskGroup(of: Void.self) { group in
+                        var it = todo.makeIterator()
+                        func next() {
+                            guard let m = it.next() else { return }
+                            group.addTask {
+                                let a = Analyzer(projectDir: dir)
+                                do { cont.yield((m, .success(try await a.analyze(path: m.path, pacing: pacing, transcribe: true)))) }
+                                catch { cont.yield((m, .failure(error))) }
+                            }
+                        }
+                        next(); next()
+                        for await _ in group { next() }
+                    }
+                    cont.finish()
+                }
+            }
+            if !todo.isEmpty { self.status = "Transcribing \(todo.count) clip\(todo.count == 1 ? "" : "s"), two at a time…" }
+            for await (m, result) in stream {
+                heard += 1
+                if todo.count > 1 { self.status = "Transcribed \(heard) of \(todo.count) clips (\(m.fileName))…" }
                 do {
-                    let out = try await analyzer.analyze(path: m.path, pacing: pacing, transcribe: true)
+                    let out = try result.get()
                     guard var p = self.project else { break }
                     p.findings[m.id] = out.flubs.findings
                     p.aiProvider = out.flubs.provider ?? p.aiProvider
@@ -179,6 +225,7 @@ final class EditorStore: ObservableObject {
                 await self.rebuildPlayer(keepTime: self.currentTime)
             }
             self.busy = false
+            self.makeProxies()
             guard let p = self.project else {
                 self.errorMessage = failed.joined(separator: "\n"); self.status = "Import failed"; return
             }
@@ -207,19 +254,23 @@ final class EditorStore: ObservableObject {
         project = p
         // Save back to the file that was opened (not always project.json).
         let path = projectFile ?? (dir as NSString).appendingPathComponent("project.json")
-        let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]; enc.dateEncodingStrategy = .iso8601
         do {
-            try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-            try enc.encode(p).write(to: URL(fileURLWithPath: path))
+            // Atomic: a crash mid-save keeps the last good file. A version every couple of minutes, undo kept on disk.
+            try ProjectFiles.save(p, to: path)
             UserDefaults.standard.set(path, forKey: "lastProject")
+            if ProjectFiles.snapshot(p, path: path) != nil { ProjectFiles.saveUndo(undoStack, path: path) }
         } catch { errorMessage = "Could not save: \(error.localizedDescription)" }
     }
     /// The project file in use; nil for a new import (saved as project.json in its folder).
     var projectFile: String?
 
     func openProject(at path: String) {
-        let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
-        guard let d = FileManager.default.contents(atPath: path), let p = try? dec.decode(Project.self, from: d) else {
+        guard let p = try? ProjectFiles.load(path) else {
+            // A damaged file: offer the newest version that still reads.
+            if let v = ProjectFiles.versions(path).first(where: { (try? ProjectFiles.load($0.path)) != nil }) {
+                errorMessage = "\((path as NSString).lastPathComponent) couldn't be read; opened the version from \(v.date.formatted()) instead."
+                openProject(at: v.path); projectFile = path; return
+            }
             errorMessage = "Could not open \(path)"; return
         }
         let dir = (path as NSString).deletingLastPathComponent
@@ -230,8 +281,9 @@ final class EditorStore: ObservableObject {
         projectFile = path
         analyses = a
         project = p
-        undoStack = []; redoStack = []
+        undoStack = ProjectFiles.loadUndo(path: path); redoStack = []
         chat = EditAgent.loadHistory(projectDir: dir)
+        DispatchQueue.main.async { self.makeProxies() }
         // Designs that were running when the app last quit carry on.
         let unfinished = p.graphics.filter { $0.isBusy }.map(\.id)
         if !unfinished.isEmpty { DispatchQueue.main.async { self.runGraphicJobs(unfinished) } }
@@ -254,7 +306,7 @@ final class EditorStore: ObservableObject {
         }
         do {
             staleGraphics = GraphicStudio.stale(p, analyses)
-            let b = try await CompositionBuilder.build(p, speech: Sound.speech(p, analyses))
+            let b = try await CompositionBuilder.build(p, speech: Sound.speech(p, analyses), proxies: useProxies)
             built = b
             let item = AVPlayerItem(asset: b.composition)
             item.audioMix = b.audioMix
@@ -438,6 +490,124 @@ final class EditorStore: ObservableObject {
         guard let p = project, let loc = p.locate(currentTime) else { return }
         let c = p.clips[loc.index]
         change("Marker added. ⌘Z to undo.") { q, _ in ProjectEditor.addMarker(&q, asset: c.assetId, source: loc.source, note: "Marker \(q.markers.count + 1)") }
+    }
+
+    // MARK: - Reference style (Stage 8)
+
+    /// "Cut it like this video": measures a reference and matches pauses, zooms and the graphics look to it.
+    func chooseReference() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.movie, .mpeg4Movie, .quickTimeMovie]
+        panel.message = "Choose a video whose style you want this edit to match"
+        guard panel.runModal() == .OK, let url = panel.url, project != nil, let dir = projectDir else { return }
+        busy = true
+        status = "Studying \(url.lastPathComponent)…"
+        Task {
+            let started = Date()
+            do {
+                let ref = try await Task.detached {
+                    try StyleAnalyzer.analyze(path: url.path, workDir: dir + "/reference-style") { step in
+                        Task { @MainActor in self.status = "Studying the reference: " + step + "…" }
+                    }
+                }.value
+                guard var p = self.project else { self.busy = false; return }
+                if let pp = self.project { ProjectFiles.snapshot(pp, path: self.projectFile ?? dir + "/project.json", force: true) }
+                self.checkpoint()
+                let notes = StyleMatch.apply(ref, to: &p, self.analyses)
+                // Zooms tighten on whoever is talking.
+                if !p.punches.isEmpty {
+                    let an = Analyzer(projectDir: dir), media = p.media, ids = Set(p.clips.map(\.videoAsset))
+                    let faces = await Task.detached { () -> [String: FaceActivity.Track] in
+                        var f: [String: FaceActivity.Track] = [:]
+                        for id in ids { if let m = media.first(where: { $0.id == id }) { f[id] = try? an.faces(m) } }
+                        return f
+                    }.value
+                    Punches.aim(&p, faces: faces)
+                }
+                self.project = p
+                self.save()
+                self.chat.append(EditAgent.Turn(role: "user", text: "Match the style of \(ref.name)"))
+                var turn = EditAgent.Turn(role: "editor", text: "Studied \(ref.name) (\(Int(ref.analysedSeconds))s): \(ref.measured). \(ref.summary)")
+                turn.applied = notes
+                self.chat.append(turn)
+                self.saveChat()
+                self.status = String(format: "Matched %@ in %.0fs. ⌘Z to undo.", ref.name, Date().timeIntervalSince(started))
+                await self.rebuildPlayer()
+            } catch { self.errorMessage = "Couldn't study the reference: \(error.localizedDescription)"; self.status = "Reference failed" }
+            self.busy = false
+        }
+    }
+
+    /// Points new zooms at whoever is talking (faces measured off the main thread, cached per clip).
+    func aimPunches() {
+        guard let p = project, let dir = projectDir, p.punches.contains(where: { $0.zoom > 1.001 && $0.cx == 0.5 && $0.cy == 0.4 }) else { return }
+        let an = Analyzer(projectDir: dir), media = p.media, ids = Set(p.clips.map(\.videoAsset))
+        Task {
+            let faces = await Task.detached { () -> [String: FaceActivity.Track] in
+                var f: [String: FaceActivity.Track] = [:]
+                for id in ids { if let m = media.first(where: { $0.id == id }) { f[id] = try? an.faces(m) } }
+                return f
+            }.value
+            guard var q = self.project else { return }
+            Punches.aim(&q, faces: faces)
+            self.project = q
+            self.save()
+            await self.rebuildPlayer()
+        }
+    }
+
+    // MARK: - Proxies and versions (Stage 9)
+
+    private var proxyJobs: Set<String> = []
+
+    /// Makes light proxies of big footage in the background, two at a time; playback switches over as each is ready.
+    func makeProxies() {
+        guard let p = project, let dir = projectDir else { return }
+        let todo = p.media.filter { m in Proxies.needs(m) && !proxyJobs.contains(m.id)
+            && !(p.proxies[m.id].map { FileManager.default.fileExists(atPath: $0) } ?? false) }
+        guard !todo.isEmpty else { return }
+        todo.forEach { proxyJobs.insert($0.id) }
+        let total = todo.count
+        proxyStatus = "Making proxies: 0 of \(total)"
+        Task {
+            var done = 0
+            await withTaskGroup(of: (String, String?, String?).self) { group in
+                var it = todo.makeIterator()
+                func next() {
+                    guard let m = it.next() else { return }
+                    group.addTask {
+                        do { return (m.id, try Proxies.make(m, projectDir: dir), nil) } catch { return (m.id, nil, "\(m.fileName): \(error.localizedDescription)") }
+                    }
+                }
+                next(); next()
+                for await (id, path, err) in group {
+                    done += 1
+                    self.proxyJobs.remove(id)
+                    if let path, var q = self.project { q.proxies[id] = path; self.project = q; self.save() }
+                    if let err { self.errorMessage = "Proxy failed — " + err }
+                    self.proxyStatus = done < total ? "Making proxies: \(done) of \(total)" : nil
+                    next()
+                }
+            }
+            if self.useProxies { await self.rebuildPlayer() }
+            self.status = "Proxies ready: big footage now plays from light copies (export still uses the originals)."
+        }
+    }
+
+    var versions: [ProjectFiles.Version] {
+        guard let dir = projectDir else { return [] }
+        return ProjectFiles.versions(projectFile ?? dir + "/project.json")
+    }
+
+    /// Goes back to a saved version (undoable).
+    func restoreVersion(_ v: ProjectFiles.Version) {
+        guard let old = try? ProjectFiles.load(v.path), let p = project, let dir = projectDir else { errorMessage = "That version can't be read."; return }
+        ProjectFiles.snapshot(p, path: projectFile ?? dir + "/project.json", force: true)
+        checkpoint()
+        project = old
+        save()
+        status = "Back to the version from \(v.date.formatted(date: .abbreviated, time: .shortened)). ⌘Z to undo."
+        Task { await rebuildPlayer() }
     }
 
     // MARK: - Graphics (designed from scratch by the design agent, rendered with transparency)
@@ -919,8 +1089,10 @@ final class EditorStore: ObservableObject {
 
     /// Applies an outcome as ONE undo step and shows where it landed.
     private func commit(_ out: EditAgent.Outcome, into turn: inout EditAgent.Turn) {
+        if let p = project, let dir = projectDir { ProjectFiles.snapshot(p, path: projectFile ?? dir + "/project.json", force: true) }
         checkpoint()
         project = out.project
+        aimPunches()
         turn.applied = out.applied
         turn.previewAt = out.previewAt
         turn.previewAsset = out.previewAsset

@@ -106,6 +106,8 @@ public enum GraphicStudio {
     /// `progress` gets short plain-English steps ("Reviewing it over the footage").
     public static func design(_ g0: Graphic, project: Project, analyses: [String: MediaAnalysis], projectDir: String,
                            progress: @escaping (String) -> Void) async throws -> Graphic {
+        // Finished before a crash or a hang but never recorded: take the render instead of designing again.
+        if let done = adopt(g0, project: project, analyses: analyses, projectDir: projectDir) { return done }
         // A few designers work at once; the rest wait their turn.
         progress("Waiting for a free designer")
         await designers.enter()
@@ -418,17 +420,20 @@ public enum GraphicStudio {
         p.graphics = []
         let built = try await CompositionBuilder.build(p)
         try? FileManager.default.removeItem(atPath: path)
-        guard let s = AVAssetExportSession(asset: built.composition, presetName: AVAssetExportPreset1280x720) else {
-            throw EngineError.other("Can't export the reference footage")
+        try await ExportQueue.run {
+            guard let s = AVAssetExportSession(asset: built.composition, presetName: AVAssetExportPreset1280x720) else {
+                throw EngineError.other("Can't export the reference footage")
+            }
+            s.videoComposition = built.videoComposition
+            s.audioMix = built.audioMix
+            s.outputURL = URL(fileURLWithPath: path)
+            s.outputFileType = .mp4
+            // Never past the composition's last frame: AVFoundation waits forever for frames that don't exist.
+            let end = min(start + duration, built.composition.duration.seconds - built.frameDuration.seconds)
+            s.timeRange = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 60000), end: CMTime(seconds: max(start + 0.1, end), preferredTimescale: 60000))
+            return s
         }
-        s.videoComposition = built.videoComposition
-        s.audioMix = built.audioMix
-        s.outputURL = URL(fileURLWithPath: path)
-        s.outputFileType = .mp4
-        s.timeRange = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 60000), duration: CMTime(seconds: duration, preferredTimescale: 60000))
-        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in s.exportAsynchronously { c.resume() } }
         withExtendedLifetime(built.sources) {}
-        guard s.status == .completed else { throw EngineError.other("Reference footage: \(s.error?.localizedDescription ?? "export failed")") }
     }
 
     /// The render must have transparency, the right length, and something visible in it.
@@ -451,13 +456,18 @@ public enum GraphicStudio {
     /// Kept only if the alpha survives; otherwise the ProRes stays.
     static func lighten(_ movie: String) async {
         let src = AVURLAsset(url: URL(fileURLWithPath: movie))
-        guard let ex = AVAssetExportSession(asset: src, presetName: AVAssetExportPresetHEVCHighestQualityWithAlpha) else { return }
         let tmp = (movie as NSString).deletingPathExtension + ".hevc.mov"
-        try? FileManager.default.removeItem(atPath: tmp)
-        ex.outputURL = URL(fileURLWithPath: tmp)
-        ex.outputFileType = .mov
-        await ex.export()
-        guard ex.status == .completed, await hasAlpha(tmp, reference: movie) else { try? FileManager.default.removeItem(atPath: tmp); return }
+        do {
+            try await ExportQueue.run(stall: 60, retries: 0) {
+                guard let ex = AVAssetExportSession(asset: src, presetName: AVAssetExportPresetHEVCHighestQualityWithAlpha) else {
+                    throw EngineError.other("no HEVC alpha")
+                }
+                ex.outputURL = URL(fileURLWithPath: tmp)
+                ex.outputFileType = .mov
+                return ex
+            }
+        } catch { try? FileManager.default.removeItem(atPath: tmp); return }
+        guard await hasAlpha(tmp, reference: movie) else { try? FileManager.default.removeItem(atPath: tmp); return }
         _ = try? FileManager.default.replaceItemAt(URL(fileURLWithPath: movie), withItemAt: URL(fileURLWithPath: tmp))
     }
 
@@ -484,6 +494,23 @@ public enum GraphicStudio {
             return x.min < 20 && x.max > 40                                                   // clear background, visible drawing
         }
         return false
+    }
+
+    /// A version newer than the graphic knows about, tagged and rendered: the work was done, only the record was lost.
+    public static func adopt(_ g0: Graphic, project: Project, analyses: [String: MediaAnalysis], projectDir: String) -> Graphic? {
+        let dir = folder(projectDir, g0.id)
+        guard let git = Tools.find("git"), let v = latestTag(git, dir), v > g0.version,
+              FileManager.default.fileExists(atPath: dir + "/renders/v\(v).mov"),
+              let start = project.timelineTime(asset: g0.anchorAsset, source: g0.anchorSource) else { return nil }
+        var g = g0
+        if let p = g.pending { g.revisions.append(p) }
+        g.pending = nil
+        g.version = v
+        g.movie = dir + "/renders/v\(v).mov"
+        g.status = .ready
+        g.message = (g.message.map { $0 + " " } ?? "") + "(Recovered: it finished before the app could record it.)"
+        g.speechKey = speechKey(project, analyses, from: start, duration: g.duration)
+        return g
     }
 
     static func latestTag(_ git: String, _ dir: String) -> Int? {

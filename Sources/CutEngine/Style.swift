@@ -70,9 +70,16 @@ public enum StyleAnalyzer {
         return s[lo] + (s[hi] - s[lo]) * (i - Double(lo))
     }
 
+    /// Cut times with double detections (a flash, a dissolve) merged: cuts closer than 0.1 s are one cut.
+    public static func dedupe(_ cuts: [Double]) -> [Double] {
+        var out: [Double] = []
+        for c in cuts.sorted() where out.last.map({ c - $0 >= 0.1 }) ?? true { out.append(c) }
+        return out
+    }
+
     /// Shot lengths from the cut times of a stretch of video.
     public static func shots(cuts: [Double], length: Double) -> [Double] {
-        let pts = [0] + cuts.filter { $0 > 0.05 && $0 < length - 0.05 }.sorted() + [length]
+        let pts = [0] + dedupe(cuts).filter { $0 > 0.05 && $0 < length - 0.05 } + [length]
         return zip(pts, pts.dropFirst()).map { $1 - $0 }.filter { $0 > 0.04 }
     }
 
@@ -101,7 +108,7 @@ public enum StyleAnalyzer {
         progress("Finding the cuts")
         let sc = try run(ffmpeg, ["-hide_banner", "-t", String(L), "-i", path, "-an", "-vf", "scale=320:-2,select='gt(scene,0.28)',showinfo",
                                   "-f", "null", "-"], timeout: 1800)
-        let cuts = sc.stderr.components(separatedBy: "pts_time:").dropFirst().compactMap { Double($0.prefix { !$0.isWhitespace }) }
+        let cuts = dedupe(sc.stderr.components(separatedBy: "pts_time:").dropFirst().compactMap { Double($0.prefix { !$0.isWhitespace }) })
         let shotLens = shots(cuts: cuts, length: L)
         var ref = ReferenceStyle(path: path, analysedSeconds: L, cutsPerMinute: Double(cuts.count) / L * 60,
                                  medianShot: percentile(shotLens, 0.5) ?? L, shortShot: percentile(shotLens, 0.25) ?? L,

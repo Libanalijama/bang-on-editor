@@ -188,6 +188,15 @@ struct TimelineView: View {
             }
             cutAt += c.duration
         }
+        // Zooms: a thin bar along the top of V1 where the picture is punched in (brighter = tighter).
+        if let p = store.project, !p.punches.isEmpty {
+            let placed = p.placedPunches
+            for (k, z) in placed.enumerated() where z.punch.zoom > 1.001 {
+                let end = k + 1 < placed.count ? placed[k + 1].start : p.duration
+                let r = CGRect(x: x(z.start), y: Self.videoTop, width: max(2, CGFloat(end - z.start) * CGFloat(store.zoom)), height: 3)
+                ctx.fill(Path(r), with: .color(.yellow.opacity(min(1, 0.35 + (z.punch.zoom - 1) * 2.5))))
+            }
+        }
         // A2: music and effects.
         let sY = Self.soundTop
         for (so, s) in store.project?.placedSounds ?? [] {

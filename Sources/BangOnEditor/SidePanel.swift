@@ -495,3 +495,36 @@ struct CaptionsSheet: View {
         .frame(width: 460)
     }
 }
+
+/// Every saved version of the project (one every couple of minutes, and before every big change).
+struct VersionsSheet: View {
+    @ObservedObject var store: EditorStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var picked: String?
+
+    var body: some View {
+        let list = store.versions
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Project versions").font(.headline)
+            Text("Saved automatically every couple of minutes and before every Ask edit, import and restore. Going back is undoable.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if list.isEmpty {
+                Text("No versions yet.").foregroundStyle(.secondary).frame(maxWidth: .infinity, minHeight: 80)
+            } else {
+                List(list, selection: $picked) { v in
+                    Text(v.date.formatted(date: .abbreviated, time: .standard)).tag(v.path)
+                }.frame(minHeight: 220)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Go Back to This Version") {
+                    if let v = list.first(where: { $0.path == picked }) { store.restoreVersion(v) }
+                    dismiss()
+                }.keyboardShortcut(.defaultAction).disabled(picked == nil)
+            }
+        }
+        .padding(16)
+        .frame(width: 420)
+    }
+}

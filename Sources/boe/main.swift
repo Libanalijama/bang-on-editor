@@ -7,6 +7,31 @@ import Foundation
 
 let args = CommandLine.arguments
 if args.count > 1 && args[1] == "chat" { runChat(args); exit(0) }
+if args.count > 2 && args[1] == "proxies" {
+    // boe proxies <project.json>: makes playback proxies for big footage, two at a time, and records them.
+    let path = URL(fileURLWithPath: args[2]).standardizedFileURL.path, dir = (path as NSString).deletingLastPathComponent
+    guard var p = try? ProjectFiles.load(path) else { print("can't open \(path)"); exit(1) }
+    let todo = p.media.filter(Proxies.needs)
+    let t = Date(), q = DispatchQueue(label: "proxies", attributes: .concurrent), g = DispatchGroup(), lock = NSLock()
+    let gate = DispatchSemaphore(value: 2)
+    for m in todo {
+        g.enter(); gate.wait()
+        q.async {
+            let t0 = Date()
+            do {
+                let out = try Proxies.make(m, projectDir: dir)
+                let mb = Double((try? FileManager.default.attributesOfItem(atPath: out)[.size] as? Int) ?? 0) / 1e6
+                lock.lock(); p.proxies[m.id] = out; lock.unlock()
+                print(String(format: "PROXY %@ (%.0fs of %dx%d) in %.0fs, %.0f MB", m.fileName, m.duration, m.width, m.height, Date().timeIntervalSince(t0), mb))
+            } catch { print("PROXY FAILED \(m.fileName): \(error.localizedDescription)") }
+            gate.signal(); g.leave()
+        }
+    }
+    g.wait()
+    try? ProjectFiles.save(p, to: path)
+    print(String(format: "PROXIES %d in %.0fs", todo.count, Date().timeIntervalSince(t)))
+    exit(0)
+}
 if args.count > 1 && args[1] == "assemble" { runAssemble(args); exit(0) }
 func opt(_ name: String) -> String? {
     guard let i = args.firstIndex(of: name), i + 1 < args.count else { return nil }

@@ -116,6 +116,10 @@ func runChat(_ args: [String]) {
     history.append(turn)
     if opt("--ops") == nil { EditAgent.saveHistory(history, projectDir: dir) }
     if !jobs.isEmpty { try? enc.encode(project).write(to: URL(fileURLWithPath: path)) }
+    if args.contains("--resume") {
+        // Carries on graphics that were queued or cut short (a finished render is adopted, not redesigned).
+        jobs += project.graphics.filter { $0.isBusy || $0.status == .failed }.map(\.id).filter { !jobs.contains($0) }
+    }
     if project.punches.contains(where: { $0.zoom > 1.001 && $0.cx == 0.5 && $0.cy == 0.4 }) {
         // Aim zooms at the speaker (faces measured once per clip and cached).
         var faces: [String: FaceActivity.Track] = [:]
@@ -145,7 +149,13 @@ func runChat(_ args: [String]) {
                     }
                 }
                 var out: [Graphic] = []
-                for await r in group { out.append(r) }
+                for await r in group {
+                    out.append(r)
+                    // Saved as each one lands, so a later failure loses nothing.
+                    if let i = project.graphics.firstIndex(where: { $0.id == r.id }) { project.graphics[i] = r }
+                    try? enc.encode(project).write(to: URL(fileURLWithPath: path), options: .atomic)
+                    print(String(format: "  [%3.0fs] %@: %@", Date().timeIntervalSince(t), r.label, r.status.rawValue)); fflush(stdout)
+                }
                 return out
             }
             sema.signal()
