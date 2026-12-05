@@ -1,4 +1,5 @@
 import AVFoundation
+import QuartzCore
 import Foundation
 
 /// Builds an AVFoundation composition from the timeline. The player and the export use the
@@ -69,7 +70,9 @@ public enum CompositionBuilder {
 
     /// `speech` (timeline spans where someone talks) lets music dip under the voices.
     /// With `proxies`, picture comes from the light proxy files where there are some (sound always from the originals).
-    public static func build(_ project: Project, speech: [ClosedRange<Double>] = [], proxies: Bool = false) async throws -> Built {
+    /// With `liveGraphics`, graphics drawn live by the editor (from their own files) are left out of the picture.
+    public static func build(_ project: Project, speech: [ClosedRange<Double>] = [], proxies: Bool = false,
+                             liveGraphics: Set<String> = []) async throws -> Built {
         let comp = AVMutableComposition()
         func track(_ t: AVMediaType) throws -> AVMutableCompositionTrack {
             guard let x = comp.addMutableTrack(withMediaType: t, preferredTrackID: kCMPersistentTrackID_Invalid) else {
@@ -117,7 +120,7 @@ public enum CompositionBuilder {
             frameDuration = CMTime(value: CMTimeValue(first.fpsDen), timescale: CMTimeScale(first.fpsNum))
         }
         // Each layer: which track, its time range on the timeline and the transform that fits it to the frame.
-        struct Layer { var track: AVMutableCompositionTrack; var from: Double; var to: Double; var tf: CGAffineTransform; var fadeOut: Double; var top: Bool; var z = 0 }
+        struct Layer { var track: AVMutableCompositionTrack; var from: Double; var to: Double; var tf: CGAffineTransform; var fadeOut: Double; var top: Bool; var z = 0; var asset: String? = nil }
         var layers: [Layer] = []
         func fit(_ tf: CGAffineTransform, _ size: CGSize) -> CGAffineTransform {
             let r = CGRect(origin: .zero, size: size).applying(tf)
@@ -138,7 +141,7 @@ public enum CompositionBuilder {
             if let srcV, pc.videoTo > pc.videoFrom {
                 let s = pc.clip.videoStart - pc.dissolveIn / 2
                 try vt.insertTimeRange(CMTimeRange(start: ct(s), duration: ct(pc.videoTo - pc.videoFrom)), of: srcV, at: ct(pc.videoFrom))
-                layers.append(Layer(track: vt, from: pc.videoFrom, to: pc.videoTo, tf: fit(tf, size), fadeOut: pc.dissolveOut, top: false))
+                layers.append(Layer(track: vt, from: pc.videoFrom, to: pc.videoTo, tf: fit(tf, size), fadeOut: pc.dissolveOut, top: false, asset: vAsset.id))
             }
             if let srcA, pc.audioTo > pc.audioFrom {
                 let s = pc.clip.srcIn - pc.leadIn
@@ -185,7 +188,7 @@ public enum CompositionBuilder {
         // Graphics: rendered with transparency, on top of everything; overlapping ones get tracks of their own.
         var gTracks: [(track: AVMutableCompositionTrack, end: Double)] = []
         for (g, start) in project.placedGraphics.sorted(by: { $0.start < $1.start }) {
-            guard g.status == .ready, let path = g.movie, FileManager.default.fileExists(atPath: path) else { continue }
+            guard g.status == .ready, !liveGraphics.contains(g.id), let path = g.movie, FileManager.default.fileExists(atPath: path) else { continue }
             let av = AVURLAsset(url: URL(fileURLWithPath: path))
             guard let srcV = try await av.loadTracks(withMediaType: .video).first else { continue }
             sources.append(av)
@@ -197,7 +200,14 @@ public enum CompositionBuilder {
             try gTracks[lane].track.insertTimeRange(CMTimeRange(start: .zero, duration: ct(len)), of: srcV, at: ct(start))
             gTracks[lane].end = start + len
             let size = try await srcV.load(.naturalSize)
-            layers.append(Layer(track: gTracks[lane].track, from: start, to: start + len, tf: fit(.identity, size), fadeOut: 0, top: true, z: 2 + lane))
+            var gtf = fit(.identity, size)
+            if let n = g.nudge, !n.isIdentity {
+                // Grown around the frame's centre, then moved.
+                let c = CGPoint(x: renderSize.width / 2, y: renderSize.height / 2)
+                gtf = gtf.concatenating(CGAffineTransform(translationX: -c.x, y: -c.y)).concatenating(CGAffineTransform(scaleX: n.scale, y: n.scale))
+                    .concatenating(CGAffineTransform(translationX: c.x + n.x * renderSize.width, y: c.y + n.y * renderSize.height))
+            }
+            layers.append(Layer(track: gTracks[lane].track, from: start, to: start + len, tf: gtf, fadeOut: 0, top: true, z: 2 + lane))
         }
         // Instructions: split the timeline at every layer edge; in each stretch, B-roll on top, then the
         // outgoing shot of a dissolve (fading out), then the incoming one.
@@ -214,11 +224,18 @@ public enum CompositionBuilder {
         }
         let cuts = edges.filter { $0 >= 0 && $0 <= total }.sorted()
         var instructions: [AVMutableVideoCompositionInstruction] = []
+        let grading = project.grade.isActive
         for (a, b) in zip(cuts, cuts.dropFirst()) where b - a > 1e-4 {
             let mid = (a + b) / 2
             let here = layers.filter { $0.from <= mid && $0.to > mid }
                 .sorted { x, y in x.z != y.z ? x.z > y.z : x.from < y.from }   // top first, then the earlier (outgoing) shot
-            let ins = AVMutableVideoCompositionInstruction()
+            let ins: AVMutableVideoCompositionInstruction
+            if grading {
+                let g = GradedInstruction()
+                g.grade = project.grade
+                for l in here where l.z == 0 { if let id = l.asset { g.graded[l.track.trackID] = id } }
+                ins = g
+            } else { ins = AVMutableVideoCompositionInstruction() }
             ins.timeRange = CMTimeRange(start: ct(a), end: ct(b))
             ins.layerInstructions = here.map { l in
                 let li = AVMutableVideoCompositionLayerInstruction(assetTrack: l.track)
@@ -243,6 +260,7 @@ public enum CompositionBuilder {
         vc.renderSize = renderSize
         vc.frameDuration = frameDuration
         vc.instructions = instructions
+        if grading { vc.customVideoCompositorClass = GradingCompositor.self }
         let mix = AVMutableAudioMix()
         mix.inputParameters = mixParams + [oaParams] + sTracks.map(\.params)
         return Built(composition: comp, audioMix: mix, videoComposition: instructions.isEmpty ? nil : vc,
@@ -274,8 +292,23 @@ public enum Exporter {
     /// project's loudness target (if set). Returns a note on the loudness pass.
     @discardableResult
     public static func exportMovie(_ project: Project, to path: String, preset: Preset, speech: [ClosedRange<Double>] = [],
+                                   subtitles cues: [Captions.Cue] = [],
                                    progress: @escaping (Float) -> Void) async throws -> String? {
         let built = try await CompositionBuilder.build(project, speech: speech)
+        // Plain subtitles are burned in by Core Animation over the finished picture.
+        var vc = built.videoComposition
+        if let style = project.subtitles, !cues.isEmpty {
+            let v = vc ?? AVMutableVideoComposition(propertiesOf: built.composition)
+            v.renderSize = built.renderSize
+            v.frameDuration = built.frameDuration
+            let parent = CALayer(), video = CALayer()
+            parent.frame = CGRect(origin: .zero, size: built.renderSize)
+            video.frame = parent.frame
+            parent.addSublayer(video)
+            parent.addSublayer(Subtitles.layer(cues, style: style, renderSize: built.renderSize))
+            v.animationTool = AVVideoCompositionCoreAnimationTool(postProcessingAsVideoLayer: video, in: parent)
+            vc = v
+        }
         let url = URL(fileURLWithPath: path)
         try? FileManager.default.removeItem(at: url)
         try await ExportQueue.run(progress: progress) {
@@ -283,7 +316,7 @@ public enum Exporter {
                 throw EngineError.other("This Mac can't export with \(preset.label)")
             }
             session.audioMix = built.audioMix
-            session.videoComposition = built.videoComposition
+            session.videoComposition = vc
             session.outputURL = url
             session.outputFileType = .mov
             session.shouldOptimizeForNetworkUse = false

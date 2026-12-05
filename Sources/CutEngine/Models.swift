@@ -294,6 +294,11 @@ public struct Project: Codable {
     public var punches: [Punch] = []
     /// Stage 9: the edit plays from light proxies of big footage (export always uses the originals).
     public var proxies: [String: String] = [:]
+    /// Stage 10: plain subtitles drawn by the editor (nil = none), and the colour grade.
+    public var subtitles: Subtitles?
+    public var grade = ColorGrade()
+    /// Spelling corrections to the transcript ("raphae" → "Raphael"), whole words, any case: subtitles and .srt.
+    public var wordFixes: [String: String] = [:]
 
     public init(name: String, media: [MediaAsset], clips: [Clip], removed: [RemovedRange], pacing: Pacing) {
         self.name = name; self.media = media; self.clips = clips; self.removed = removed; self.pacing = pacing
@@ -301,7 +306,7 @@ public struct Project: Codable {
 
     enum CodingKeys: String, CodingKey {
         case version, name, media, clips, removed, pacing, notes, createdAt, updatedAt
-        case manualRemovals, restored, splits, findings, aiProvider, aiError, order, takeGroups, excluded, multicam, overlays, broll, cutStyles, markers, graphics, brand, soundFiles, sounds, mix, reference, feelOverride, punches, proxies
+        case manualRemovals, restored, splits, findings, aiProvider, aiError, order, takeGroups, excluded, multicam, overlays, broll, cutStyles, markers, graphics, brand, soundFiles, sounds, mix, reference, feelOverride, punches, proxies, subtitles, grade, wordFixes
         // Stage 1–2 files (one clip): read and converted, never written.
         case restoredSpans, splitPoints
     }
@@ -341,6 +346,9 @@ public struct Project: Codable {
         feelOverride = try c.decodeIfPresent(Feel.self, forKey: .feelOverride)
         punches = try c.decodeIfPresent([Punch].self, forKey: .punches) ?? []
         proxies = try c.decodeIfPresent([String: String].self, forKey: .proxies) ?? [:]
+        subtitles = try c.decodeIfPresent(Subtitles.self, forKey: .subtitles)
+        grade = try c.decodeIfPresent(ColorGrade.self, forKey: .grade) ?? ColorGrade()
+        wordFixes = try c.decodeIfPresent([String: String].self, forKey: .wordFixes) ?? [:]
         if let first = media.first?.id {
             if let old = try c.decodeIfPresent([TimeSpan].self, forKey: .restoredSpans), !old.isEmpty { restored[first, default: []] += old }
             if let old = try c.decodeIfPresent([Double].self, forKey: .splitPoints), !old.isEmpty { splits[first, default: []] += old }
@@ -364,6 +372,7 @@ public struct Project: Codable {
         try c.encode(soundFiles, forKey: .soundFiles); try c.encode(sounds, forKey: .sounds); try c.encode(mix, forKey: .mix)
         try c.encodeIfPresent(reference, forKey: .reference); try c.encodeIfPresent(feelOverride, forKey: .feelOverride)
         try c.encode(punches, forKey: .punches); try c.encode(proxies, forKey: .proxies)
+        try c.encodeIfPresent(subtitles, forKey: .subtitles); try c.encode(grade, forKey: .grade); try c.encode(wordFixes, forKey: .wordFixes)
     }
 
     /// Clips in story order (excluded ones and the extra angles of multicam groups left out).

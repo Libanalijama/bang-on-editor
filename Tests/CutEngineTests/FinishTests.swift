@@ -1,0 +1,102 @@
+import CoreImage
+import XCTest
+@testable import CutEngine
+
+/// Stage 10: subtitles, grade, Premiere XML, the sound library and the bounce check.
+final class FinishTests: XCTestCase {
+    let asset = MediaAsset(id: "a", path: "/tmp/a b.mov", duration: 20, fpsNum: 25, fpsDen: 1,
+                           width: 1920, height: 1080, hasAudio: true, startTimecodeFrames: nil, startTimecode: nil)
+
+    func project() -> Project {
+        var p = Project(name: "t", media: [asset], clips: [], removed: [], pacing: .tight)
+        p.clips = [Clip(assetId: "a", srcIn: 1, srcOut: 5), Clip(assetId: "a", srcIn: 8, srcOut: 10)]
+        return p
+    }
+
+    func testWordFixesKeepPunctuationAndCase() {
+        var p = project()
+        p.wordFixes = ["raphae": "Raphael"]
+        XCTAssertEqual(p.fixWord("Raphae,"), "Raphael,")
+        XCTAssertEqual(p.fixWord("RAPHAE"), "Raphael")
+        XCTAssertEqual(p.fixWord("Raphaela"), "Raphaela", "whole words only")
+    }
+
+    func testOldProjectsDecodeWithoutTheNewFields() throws {
+        let data = try JSONEncoder().encode(project())
+        var o = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+        o["subtitles"] = nil; o["grade"] = nil; o["wordFixes"] = nil
+        let p = try JSONDecoder().decode(Project.self, from: JSONSerialization.data(withJSONObject: o))
+        XCTAssertNil(p.subtitles)
+        XCTAssertFalse(p.grade.isActive)
+    }
+
+    func testLooksAndGradeChangeThePicture() {
+        XCTAssertNil(ColorGrade.look("nonsense"))
+        XCTAssertFalse(ColorGrade.look("none")!.isActive)
+        let warm = ColorGrade.look("warm")!
+        XCTAssertTrue(warm.isActive)
+        // A mid grey gets warmer: more red than blue.
+        let grey = CIImage(color: CIColor(red: 0.5, green: 0.5, blue: 0.5)).cropped(to: CGRect(x: 0, y: 0, width: 8, height: 8))
+        var px = [UInt8](repeating: 0, count: 4)
+        GradingCompositor.context.render(warm.apply(grey, asset: nil), toBitmap: &px, rowBytes: 4,
+                                         bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+        XCTAssertGreaterThan(Int(px[0]), Int(px[2]) + 5)
+    }
+
+    func testCubeLUTParses() throws {
+        let path = NSTemporaryDirectory() + "id.cube"
+        var s = "LUT_3D_SIZE 2\n"
+        for b in 0..<2 { for g in 0..<2 { for r in 0..<2 { s += "\(r) \(g) \(b)\n" } } }
+        try s.write(toFile: path, atomically: true, encoding: .utf8)
+        XCTAssertEqual(LUT.load(path)?.size, 2)
+    }
+
+    func testPremiereXMLHasTheCutWithRelinkablePaths() throws {
+        let x = PremiereXML.xml(project())
+        XCTAssertTrue(x.contains("<xmeml version=\"4\">"))
+        XCTAssertEqual(x.components(separatedBy: "<clipitem").count - 1, 4, "two picture and two sound clips")
+        XCTAssertTrue(x.contains("file://localhost/tmp/a%20b.mov"))
+        XCTAssertTrue(x.contains("<start>100</start><end>150</end><in>200</in><out>250</out>"), "second clip at 4 s, from 8 s, at 25 fps")
+        // Well-formed.
+        _ = try XMLDocument(xmlString: x)
+    }
+
+    func testSoundKindsFromNames() {
+        XCTAssertEqual(SoundLibrary.kind(of: "/x/Nikko/Whooshs/Air 3.wav"), "whoosh")
+        XCTAssertEqual(SoundLibrary.kind(of: "/x/AskLibz SFX/Impact/thing.wav"), "impact")
+        XCTAssertEqual(SoundLibrary.kind(of: "/x/Downloads/Cinematic Riser 2.mp3"), "riser")
+        XCTAssertNil(SoundLibrary.kind(of: "/x/Downloads/guitar loop.wav"), "no 'ui' inside 'guitar'")
+    }
+
+    func testBouncyEntranceIsCaughtSmoothOneIsNot() {
+        func track(_ size: (Double) -> Double) -> [Motion.Sample] {
+            (0..<60).map { i in let t = Double(i) / 30, w = size(t); return Motion.Sample(t: t, area: w * w, cx: 0.5, cy: 0.5, w: w, h: w) }
+        }
+        // back.out: grows to 115% at 0.3 s, settles to 100% by 0.45 s.
+        let bouncy = track { t in t < 0.3 ? 0.3 * 1.15 * t / 0.3 : t < 0.45 ? 0.3 * (1.15 - 0.15 * (t - 0.3) / 0.15) : 0.3 }
+        let smooth = track { t in t < 0.5 ? 0.3 * (1 - pow(1 - t / 0.5, 3)) : 0.3 }
+        XCTAssertEqual(Motion.overshoots(bouncy).count, 1)
+        XCTAssertTrue(Motion.overshoots(smooth).isEmpty)
+    }
+
+    func testBouncyEasesFoundInFilesUnlessAsked() throws {
+        let dir = NSTemporaryDirectory() + "g-\(UUID().uuidString)"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try "<script>tl.from('#t',{scale:0,ease:'back.out(3)'})</script>".write(toFile: dir + "/index.html", atomically: true, encoding: .utf8)
+        XCTAssertFalse(Motion.bouncyEases(in: dir, brief: "a calm title").isEmpty)
+        XCTAssertTrue(Motion.bouncyEases(in: dir, brief: "a playful bouncy sticker").isEmpty)
+    }
+
+    func testInstantTextAndColourChanges() throws {
+        let root = NSTemporaryDirectory() + "p-\(UUID().uuidString)"
+        let dir = GraphicStudio.folder(root, "g1")
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try "<style>#t{color:#FFCC00}</style><div id=\"t\">WORK HARD</div><script>var s='WORK HARD'</script>".write(toFile: dir + "/index.html", atomically: true, encoding: .utf8)
+        XCTAssertEqual(GraphicStudio.texts(root, "g1"), ["WORK HARD"])
+        XCTAssertEqual(GraphicStudio.colors(root, "g1"), ["#FFCC00"])
+        XCTAssertTrue(GraphicStudio.replace(root, "g1", text: "WORK HARD", with: "GRAFT"))
+        XCTAssertTrue(GraphicStudio.replace(root, "g1", text: "#FFCC00", with: "#FFFFFF"))
+        let s = try String(contentsOfFile: dir + "/index.html", encoding: .utf8)
+        XCTAssertTrue(s.contains(">GRAFT<") && s.contains("#FFFFFF") && s.contains("'WORK HARD'"), "shown text only; scripts untouched")
+    }
+}

@@ -21,6 +21,13 @@ final class EditorStore: ObservableObject {
     @Published var showNewGraphic = false
     @Published var showCaptions = false
     @Published var showVersions = false
+    @Published var showColor = false
+    /// Plain subtitle cues for the preview (the export burns in the same ones).
+    @Published var subtitleCues: [Captions.Cue] = []
+    /// Graphics are played live from their files (instant changes); off = play their renders.
+    @Published var liveGraphics = UserDefaults.standard.object(forKey: "liveGraphics") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(liveGraphics, forKey: "liveGraphics"); Task { await rebuildPlayer() } }
+    }
     /// Play big footage from light proxies (export always uses the originals).
     @Published var useProxies = UserDefaults.standard.object(forKey: "useProxies") as? Bool ?? true {
         didSet { UserDefaults.standard.set(useProxies, forKey: "useProxies"); Task { await rebuildPlayer() } }
@@ -44,6 +51,8 @@ final class EditorStore: ObservableObject {
 
     let player = AVPlayer()
     private var built: CompositionBuilder.Built?
+    /// The picture's size (what the overlays are laid out against).
+    var renderSize: CGSize { built?.renderSize ?? project?.graphicSize ?? CGSize(width: 1920, height: 1080) }
     private var timeObserver: Any?
     private var undoStack: [Project] = []
     private var redoStack: [Project] = []
@@ -306,7 +315,8 @@ final class EditorStore: ObservableObject {
         }
         do {
             staleGraphics = GraphicStudio.stale(p, analyses)
-            let b = try await CompositionBuilder.build(p, speech: Sound.speech(p, analyses), proxies: useProxies)
+            subtitleCues = p.subtitles == nil ? [] : Captions.subtitleCues(p, analyses)
+            let b = try await CompositionBuilder.build(p, speech: Sound.speech(p, analyses), proxies: useProxies, liveGraphics: liveGraphicIDs)
             built = b
             let item = AVPlayerItem(asset: b.composition)
             item.audioMix = b.audioMix
@@ -505,11 +515,13 @@ final class EditorStore: ObservableObject {
         Task {
             let started = Date()
             do {
-                let ref = try await Task.detached {
+                var ref = try await Task.detached {
                     try StyleAnalyzer.analyze(path: url.path, workDir: dir + "/reference-style") { step in
                         Task { @MainActor in self.status = "Studying the reference: " + step + "…" }
                     }
                 }.value
+                self.status = "Studying the reference: measuring how its text moves…"
+                ref.entrances = await Motion.referenceEntrances(url.path, workDir: dir + "/reference-style/motion")
                 guard var p = self.project else { self.busy = false; return }
                 if let pp = self.project { ProjectFiles.snapshot(pp, path: self.projectFile ?? dir + "/project.json", force: true) }
                 self.checkpoint()
@@ -636,6 +648,118 @@ final class EditorStore: ObservableObject {
         graphicsChange("Designing “\(label)”. It appears on the G lane when it's ready (a few minutes).", rebuild: false) { $0.graphics.append(g) }
         selectedGraphicID = g.id; selectedOverlayID = nil; selectedClipID = nil
         runGraphicJobs([g.id])
+    }
+
+    /// Graphics drawn live from their files in the preview (their renders are left out of the picture).
+    var liveGraphicIDs: Set<String> {
+        guard liveGraphics, let p = project, let dir = projectDir, GraphicStudio.runtimeScript() != nil else { return [] }
+        return Set(p.graphics.filter { !$0.captions && FileManager.default.fileExists(atPath: GraphicStudio.folder(dir, $0.id) + "/index.html")
+            && ($0.status == .ready || $0.needsRender == true) }.map(\.id))
+    }
+
+    // MARK: Instant graphic changes (no designer)
+
+    func graphicTexts(_ id: String) -> [String] { projectDir.map { GraphicStudio.texts($0, id) } ?? [] }
+    func graphicColors(_ id: String) -> [String] { projectDir.map { GraphicStudio.colors($0, id) } ?? [] }
+
+    /// Changes a word or a colour in the graphic's files; the live preview shows it at once, export renders it.
+    func replaceInGraphic(_ id: String, _ old: String, _ new: String) {
+        guard let dir = projectDir, GraphicStudio.replace(dir, id, text: old, with: new) else { return }
+        graphicsChange("Changed “\(old)” to “\(new)”. It's rendered again when you export.", rebuild: !liveGraphicIDs.contains(id)) { p in
+            if let i = p.graphics.firstIndex(where: { $0.id == id }) { p.graphics[i].needsRender = true }
+        }
+    }
+
+    /// Moves or resizes a graphic (shares of the frame; scale 1 = as designed). No render needed.
+    func nudgeGraphic(_ id: String, x: Double? = nil, y: Double? = nil, scale: Double? = nil) {
+        graphicsChange(nil, undoStep: true, rebuild: !liveGraphicIDs.contains(id)) { p in
+            guard let i = p.graphics.firstIndex(where: { $0.id == id }) else { return }
+            var n = p.graphics[i].nudge ?? Graphic.Nudge()
+            if let x { n.x = max(-0.5, min(0.5, x)) }
+            if let y { n.y = max(-0.5, min(0.5, y)) }
+            if let scale { n.scale = max(0.3, min(2.5, scale)) }
+            p.graphics[i].nudge = n.isIdentity ? nil : n
+        }
+    }
+
+    /// Renders the graphics changed by hand, before an export.
+    func renderChangedGraphics() async {
+        guard let dir = projectDir, let p = project else { return }
+        for g in p.graphics where g.needsRender == true {
+            status = "Rendering “\(g.label)” with your changes…"
+            if let r = try? await GraphicStudio.rerender(g, projectDir: dir), let i = project?.graphics.firstIndex(where: { $0.id == g.id }) {
+                project?.graphics[i] = r
+            }
+        }
+        save()
+    }
+
+    // MARK: Subtitles and colour
+
+    func setSubtitles(_ on: Bool) {
+        change(on ? "Subtitles on. ⌘Z to undo." : "Subtitles off. ⌘Z to undo.") { p, _ in p.subtitles = on ? (p.subtitles ?? Subtitles()) : nil }
+    }
+
+    func setSubtitleSize(_ size: Double) {
+        guard project?.subtitles != nil else { return }
+        graphicsChange(nil, undoStep: false) { $0.subtitles?.size = max(0.025, min(0.09, size)) }
+    }
+
+    func fixWord(_ word: String, to: String) {
+        let w = word.trimmingCharacters(in: .whitespaces), t = to.trimmingCharacters(in: .whitespaces)
+        guard !w.isEmpty, !t.isEmpty else { return }
+        change("“\(w)” is now spelled “\(t)” in the subtitles. ⌘Z to undo.") { p, _ in p.wordFixes[w] = t }
+    }
+
+    /// Live while dragging a slider: one undo step per adjustment session (call with undo: true at the start).
+    func setGrade(_ g: ColorGrade, undo: Bool = false) {
+        graphicsChange(nil, undoStep: undo) { $0.grade = g }
+    }
+
+    func applyLook(_ name: String) {
+        guard var g = ColorGrade.look(name) else { return }
+        g.cameras = project?.grade.cameras ?? [:]
+        g.lut = project?.grade.lut
+        graphicsChange("Look: \(name). ⌘Z to undo.") { $0.grade = g }
+    }
+
+    func chooseLUT() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.init(filenameExtension: "cube")].compactMap { $0 }
+        panel.message = "Choose a .cube LUT"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard LUT.load(url.path) != nil else { errorMessage = "That LUT couldn't be read (3D .cube files only)."; return }
+        graphicsChange("LUT \(url.lastPathComponent). ⌘Z to undo.") { $0.grade.lut = url.path; $0.grade.lutAmount = 1 }
+    }
+
+    func matchCameras() {
+        guard let p = project else { return }
+        status = "Matching the cameras…"
+        Task {
+            let cams = await CameraMatcher.match(p)
+            guard self.project != nil else { return }
+            self.graphicsChange(cams.isEmpty ? "Only one camera: nothing to match." : "Matched \(cams.count + 1) cameras to the first. ⌘Z to undo.") { $0.grade.cameras = cams }
+        }
+    }
+
+    func exportPremiere() {
+        guard let p = project else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "\(p.name).xml"
+        if let dir = projectDir { panel.directoryURL = URL(fileURLWithPath: dir) }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        Task {
+            await renderChangedGraphics()
+            guard let p = self.project else { return }
+            do {
+                try PremiereXML.write(p, to: url.path)
+                if p.subtitles != nil {
+                    try? Captions.srt(Captions.subtitleCues(p, self.analyses)).write(to: url.deletingPathExtension().appendingPathExtension("srt"), atomically: true, encoding: .utf8)
+                }
+                self.status = "Saved for Premiere: \(url.lastPathComponent). In Premiere: File → Import."
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            } catch { self.errorMessage = error.localizedDescription }
+        }
     }
 
     /// Asks the designer to change the selected graphic.
@@ -1098,6 +1222,7 @@ final class EditorStore: ObservableObject {
         turn.previewAsset = out.previewAsset
         afterEdit(out.applied.count == 1 ? out.applied[0] + ". ⌘Z to undo." : "\(out.applied.count) changes. ⌘Z undoes them all.")
         runGraphicJobs(out.graphicJobs)
+        if out.matchCameras { matchCameras() }
         if let s = out.previewAt, let a = out.previewAsset { player.pause(); seek(max(0, playPoint(asset: a, source: s) - 2)) }
     }
 
@@ -1166,13 +1291,17 @@ final class EditorStore: ObservableObject {
         let started = Date()
         Task {
             do {
+                await self.renderChangedGraphics()
+                let p = self.project ?? p
                 let an = self.analyses
-                let note = try await Exporter.exportMovie(p, to: url.path, preset: preset, speech: Sound.speech(p, an)) { f in
+                let cues = Captions.subtitleCues(p, an)
+                let note = try await Exporter.exportMovie(p, to: url.path, preset: preset, speech: Sound.speech(p, an),
+                                                          subtitles: p.subtitles == nil ? [] : cues) { f in
                     Task { @MainActor in self.exportProgress = f }
                 }
                 // A captions file beside the movie, for YouTube or any player.
                 let srt = url.deletingPathExtension().appendingPathExtension("srt")
-                try? Captions.srt(Captions.cues(p, an)).write(to: srt, atomically: true, encoding: .utf8)
+                try? Captions.srt(cues).write(to: srt, atomically: true, encoding: .utf8)
                 status = String(format: "Exported %@ (+ captions .srt) in %.0fs", url.lastPathComponent, Date().timeIntervalSince(started))
                     + (note.map { " — " + $0 } ?? "")
                 NSWorkspace.shared.activateFileViewerSelecting([url])

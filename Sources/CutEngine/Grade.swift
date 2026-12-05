@@ -1,0 +1,251 @@
+import AVFoundation
+import CoreImage
+import Foundation
+
+/// A colour grade for the story footage (B-roll and graphics are left alone). Preview and export run the
+/// same Core Image filters inside one compositor, so what you see is what you export.
+public struct ColorGrade: Codable, Equatable {
+    /// Exposure in stops (0 = as shot).
+    public var exposure = 0.0
+    /// 1 = as shot; 1.1 = a little more contrast.
+    public var contrast = 1.0
+    /// 1 = as shot; 0 = black and white.
+    public var saturation = 1.0
+    /// Warmth: + warmer (orange), − cooler (blue). Roughly hundreds of kelvin: 1 ≈ 500 K.
+    public var warmth = 0.0
+    /// Tint: + magenta, − green.
+    public var tint = 0.0
+    /// 0 = none … 1 = strong darkening of the corners.
+    public var vignette = 0.0
+    /// A .cube LUT file (3D), applied after the other adjustments, mixed in by `lutAmount`.
+    public var lut: String?
+    public var lutAmount = 1.0
+    /// Per-camera fixes so every angle matches (asset id → red, green, blue gains and an exposure offset).
+    public var cameras: [String: CameraMatch] = [:]
+
+    public struct CameraMatch: Codable, Equatable {
+        public var r = 1.0, g = 1.0, b = 1.0, exposure = 0.0
+        public init(r: Double = 1, g: Double = 1, b: Double = 1, exposure: Double = 0) { self.r = r; self.g = g; self.b = b; self.exposure = exposure }
+    }
+
+    public init() {}
+
+    public init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        exposure = try c.decodeIfPresent(Double.self, forKey: .exposure) ?? 0
+        contrast = try c.decodeIfPresent(Double.self, forKey: .contrast) ?? 1
+        saturation = try c.decodeIfPresent(Double.self, forKey: .saturation) ?? 1
+        warmth = try c.decodeIfPresent(Double.self, forKey: .warmth) ?? 0
+        tint = try c.decodeIfPresent(Double.self, forKey: .tint) ?? 0
+        vignette = try c.decodeIfPresent(Double.self, forKey: .vignette) ?? 0
+        lut = try c.decodeIfPresent(String.self, forKey: .lut)
+        lutAmount = try c.decodeIfPresent(Double.self, forKey: .lutAmount) ?? 1
+        cameras = try c.decodeIfPresent([String: CameraMatch].self, forKey: .cameras) ?? [:]
+    }
+
+    /// True when it changes the picture at all.
+    public var isActive: Bool {
+        abs(exposure) > 1e-3 || abs(contrast - 1) > 1e-3 || abs(saturation - 1) > 1e-3 || abs(warmth) > 1e-3
+            || abs(tint) > 1e-3 || vignette > 1e-3 || (lut != nil && lutAmount > 1e-3) || !cameras.isEmpty
+    }
+
+    /// Named starting points. Applied over the camera matching, which stays.
+    public static func look(_ name: String) -> ColorGrade? {
+        var g = ColorGrade()
+        switch name.lowercased() {
+        case "natural", "clean": g.contrast = 1.06; g.saturation = 1.05
+        case "warm": g.contrast = 1.06; g.saturation = 1.05; g.warmth = 0.8
+        case "cool": g.contrast = 1.06; g.warmth = -0.7; g.saturation = 0.97
+        case "cinematic", "film": g.contrast = 1.14; g.saturation = 0.88; g.warmth = 0.35; g.vignette = 0.35; g.exposure = -0.1
+        case "punchy", "vivid", "youtube": g.contrast = 1.15; g.saturation = 1.22; g.exposure = 0.05
+        case "moody", "dark": g.contrast = 1.18; g.saturation = 0.8; g.exposure = -0.25; g.vignette = 0.5; g.warmth = -0.2
+        case "bw", "black and white", "mono": g.saturation = 0; g.contrast = 1.2
+        case "none", "off", "reset": break
+        default: return nil
+        }
+        return g
+    }
+
+    /// The grade applied to one frame of camera `asset`.
+    public func apply(_ image: CIImage, asset: String?) -> CIImage {
+        var img = image
+        if let a = asset, let m = cameras[a] {
+            img = img.applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: CGFloat(m.r), y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: CGFloat(m.g), z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: CGFloat(m.b), w: 0)])
+            if abs(m.exposure) > 1e-3 { img = img.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: m.exposure]) }
+        }
+        if abs(exposure) > 1e-3 { img = img.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: exposure]) }
+        if abs(warmth) > 1e-3 || abs(tint) > 1e-3 {
+            // Telling Core Image the light was bluer than it was warms the picture.
+            img = img.applyingFilter("CITemperatureAndTint", parameters: [
+                "inputNeutral": CIVector(x: CGFloat(6500 + warmth * 500), y: CGFloat(tint * 20)),
+                "inputTargetNeutral": CIVector(x: 6500, y: 0)])
+        }
+        if abs(contrast - 1) > 1e-3 || abs(saturation - 1) > 1e-3 {
+            img = img.applyingFilter("CIColorControls", parameters: [kCIInputContrastKey: contrast, kCIInputSaturationKey: saturation])
+        }
+        if let lut, lutAmount > 1e-3, let cube = LUT.load(lut) {
+            let graded = img.applyingFilter("CIColorCubeWithColorSpace", parameters: [
+                "inputCubeDimension": cube.size, "inputCubeData": cube.data,
+                "inputColorSpace": CGColorSpace(name: CGColorSpace.sRGB)!])
+            img = lutAmount >= 0.999 ? graded : graded.applyingFilter("CIDissolveTransition", parameters: [
+                kCIInputTargetImageKey: img, kCIInputTimeKey: 1 - lutAmount])
+        }
+        if vignette > 1e-3 {
+            let e = image.extent
+            img = img.applyingFilter("CIVignetteEffect", parameters: [
+                kCIInputCenterKey: CIVector(x: e.midX, y: e.midY), kCIInputRadiusKey: max(e.width, e.height) * 0.62,
+                kCIInputIntensityKey: vignette, "inputFalloff": 0.6])
+        }
+        return img.cropped(to: image.extent)
+    }
+}
+
+/// .cube 3D LUTs, read once and kept.
+public enum LUT {
+    public struct Cube { public var size: Int; public var data: Data }
+    nonisolated(unsafe) static var cache: [String: Cube] = [:]
+    static let lock = NSLock()
+
+    public static func load(_ path: String) -> Cube? {
+        lock.lock(); defer { lock.unlock() }
+        if let c = cache[path] { return c }
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+        var size = 0, values: [Float] = []
+        for line in text.split(whereSeparator: \.isNewline) {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if t.isEmpty || t.hasPrefix("#") { continue }
+            if t.hasPrefix("LUT_3D_SIZE") { size = Int(t.split(separator: " ").last ?? "") ?? 0; continue }
+            let parts = t.split(separator: " ").compactMap { Float($0) }
+            if parts.count == 3 { values += parts + [1] }
+        }
+        guard size > 1, values.count == size * size * size * 4 else { return nil }
+        let c = Cube(size: size, data: values.withUnsafeBufferPointer { Data(buffer: $0) })
+        cache[path] = c
+        return c
+    }
+}
+
+// MARK: - Compositor
+
+/// An instruction that knows which tracks carry story footage, and from which camera, in its stretch.
+public final class GradedInstruction: AVMutableVideoCompositionInstruction, @unchecked Sendable {
+    public var grade = ColorGrade()
+    /// Track → camera asset id, for the layers that get the grade.
+    public var graded: [CMPersistentTrackID: String] = [:]
+}
+
+/// Draws each frame like AVFoundation's own compositor (layer transforms and opacity ramps, top layer first)
+/// and grades the story footage on the way. Used only when the project has a grade.
+public final class GradingCompositor: NSObject, AVVideoCompositing {
+    static let context = CIContext(options: [.cacheIntermediates: false])
+
+    public var sourcePixelBufferAttributes: [String: any Sendable]? {
+        [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferMetalCompatibilityKey as String: true]
+    }
+    public var requiredPixelBufferAttributesForRenderContext: [String: any Sendable] {
+        [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferMetalCompatibilityKey as String: true]
+    }
+    public func renderContextChanged(_ newRenderContext: AVVideoCompositionRenderContext) {}
+
+    public func startRequest(_ request: AVAsynchronousVideoCompositionRequest) {
+        guard let out = request.renderContext.newPixelBuffer() else {
+            request.finish(with: NSError(domain: "Grade", code: 1)); return
+        }
+        let size = request.renderContext.size
+        let t = request.compositionTime
+        var frame = CIImage(color: .black).cropped(to: CGRect(origin: .zero, size: size))
+        if let ins = request.videoCompositionInstruction as? AVVideoCompositionInstruction {
+            let graded = (ins as? GradedInstruction)?.graded ?? [:]
+            let grade = (ins as? GradedInstruction)?.grade ?? ColorGrade()
+            // layerInstructions are top first; draw bottom up.
+            for li in ins.layerInstructions.reversed() {
+                guard let px = request.sourceFrame(byTrackID: li.trackID) else { continue }
+                var img = CIImage(cvPixelBuffer: px)
+                let h = img.extent.height
+                if let asset = graded[li.trackID] { img = grade.apply(img, asset: asset) }
+                // AVFoundation transforms work top-down; Core Image bottom-up.
+                let tf = Self.transform(li, at: t)
+                let flipIn = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: h)
+                let flipOut = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: size.height)
+                img = img.transformed(by: flipIn.concatenating(tf).concatenating(flipOut))
+                let o = Self.opacity(li, at: t)
+                if o < 0.999 {
+                    img = img.applyingFilter("CIColorMatrix", parameters: ["inputAVector": CIVector(x: 0, y: 0, z: 0, w: CGFloat(o))])
+                }
+                frame = img.composited(over: frame)
+            }
+        }
+        Self.context.render(frame.cropped(to: CGRect(origin: .zero, size: size)), to: out, bounds: CGRect(origin: .zero, size: size),
+                            colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+        request.finish(withComposedVideoFrame: out)
+    }
+
+    static func transform(_ li: AVVideoCompositionLayerInstruction, at t: CMTime) -> CGAffineTransform {
+        var a = CGAffineTransform.identity, b = CGAffineTransform.identity, r = CMTimeRange.zero
+        guard li.getTransformRamp(for: t, start: &a, end: &b, timeRange: &r) else { return a }
+        guard r.duration.seconds > 0, a != b else { return a }
+        let k = CGFloat(max(0, min(1, (t - r.start).seconds / r.duration.seconds)))
+        func mix(_ x: CGFloat, _ y: CGFloat) -> CGFloat { x + (y - x) * k }
+        return CGAffineTransform(a: mix(a.a, b.a), b: mix(a.b, b.b), c: mix(a.c, b.c), d: mix(a.d, b.d), tx: mix(a.tx, b.tx), ty: mix(a.ty, b.ty))
+    }
+
+    static func opacity(_ li: AVVideoCompositionLayerInstruction, at t: CMTime) -> Float {
+        var a: Float = 1, b: Float = 1, r = CMTimeRange.zero
+        guard li.getOpacityRamp(for: t, startOpacity: &a, endOpacity: &b, timeRange: &r) else { return a }
+        guard r.duration.seconds > 0 else { return a }
+        let k = Float(max(0, min(1, (t - r.start).seconds / r.duration.seconds)))
+        return a + (b - a) * k
+    }
+}
+
+// MARK: - Matching cameras
+
+public enum CameraMatcher {
+    /// Average colour of a camera's picture over a few frames, in linear light (0…1).
+    public static func average(_ path: String, at times: [Double]) async -> (r: Double, g: Double, b: Double)? {
+        let gen = AVAssetImageGenerator(asset: AVURLAsset(url: URL(fileURLWithPath: path)))
+        gen.appliesPreferredTrackTransform = true
+        gen.maximumSize = CGSize(width: 320, height: 320)
+        var sum = (0.0, 0.0, 0.0), n = 0.0
+        for t in times {
+            guard let img = try? await gen.image(at: CMTime(seconds: t, preferredTimescale: 600)).image else { continue }
+            let ci = CIImage(cgImage: img)
+            let avg = ci.applyingFilter("CIAreaAverage", parameters: [kCIInputExtentKey: CIVector(cgRect: ci.extent)])
+            var px = [UInt8](repeating: 0, count: 4)
+            GradingCompositor.context.render(avg, toBitmap: &px, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+                                             format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+            // Linear light, where the compositor's gains apply.
+            sum.0 += pow(Double(px[0]) / 255, 2.2); sum.1 += pow(Double(px[1]) / 255, 2.2); sum.2 += pow(Double(px[2]) / 255, 2.2); n += 1
+        }
+        guard n > 0 else { return nil }
+        return (sum.0 / n, sum.1 / n, sum.2 / n)
+    }
+
+    /// Gains that bring every camera in the edit to the colour balance and brightness of the first one.
+    public static func match(_ p: Project) async -> [String: ColorGrade.CameraMatch] {
+        let ids = Array(NSOrderedSet(array: p.clips.map(\.videoAsset))) as? [String] ?? []
+        guard ids.count > 1 else { return [:] }
+        var avgs: [String: (r: Double, g: Double, b: Double)] = [:]
+        for id in ids {
+            guard let a = p.asset(id) else { continue }
+            let times = p.clips.filter { $0.videoAsset == id }.prefix(6).map { $0.videoStart + $0.duration / 2 }
+            avgs[id] = await average(a.path, at: times)
+        }
+        guard let ref = avgs[ids[0]] else { return [:] }
+        // The average of a frame is part lighting, part what's in shot (a white wall, a dark set), so only half
+        // the measured difference is corrected, and gently: gains within ±12%, exposure within ±0.5 stop.
+        func gain(_ x: Double) -> Double { max(0.88, min(1.12, pow(x, 0.5))) }
+        let lum = { (c: (r: Double, g: Double, b: Double)) in 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+        var out: [String: ColorGrade.CameraMatch] = [:]
+        for id in ids.dropFirst() {
+            guard let a = avgs[id], a.r > 0.001, a.g > 0.001, a.b > 0.001 else { continue }
+            let k = lum(ref) / max(0.001, lum(a))
+            out[id] = ColorGrade.CameraMatch(r: gain(ref.r / a.r / k), g: gain(ref.g / a.g / k), b: gain(ref.b / a.b / k),
+                                             exposure: max(-0.5, min(0.5, log2(k) / 2)))
+        }
+        return out
+    }
+}

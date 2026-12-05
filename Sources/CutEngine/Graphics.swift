@@ -33,6 +33,17 @@ public struct Graphic: Codable, Equatable, Identifiable {
     /// The words (and their timing) the current version was designed to. When the edit changes them,
     /// the graphic is out of date and can be updated.
     public var speechKey: String?
+    /// Instant changes made without the designer: position and size (applied by the editor, no re-render).
+    public var nudge: Nudge?
+    /// Text or colours were changed by hand since the last render: rendered again at export.
+    public var needsRender: Bool?
+
+    public struct Nudge: Codable, Equatable {
+        /// Shares of the frame (+ right, + down) and size (1 = as designed).
+        public var x = 0.0, y = 0.0, scale = 1.0
+        public init(x: Double = 0, y: Double = 0, scale: Double = 1) { self.x = x; self.y = y; self.scale = scale }
+        public var isIdentity: Bool { abs(x) < 1e-4 && abs(y) < 1e-4 && abs(scale - 1) < 1e-4 }
+    }
 
     public init(id: String = "g" + UUID().uuidString.prefix(8).lowercased(), label: String, brief: String,
                 anchorAsset: String, anchorSource: Double, duration: Double) {
@@ -163,6 +174,12 @@ public enum GraphicStudio {
             try? fm.removeItem(atPath: dest)
             try? fm.copyItem(atPath: f, toPath: dest)
         }
+        for (i, e) in (project.reference?.entrances ?? []).enumerated() {
+            guard let strip = e.strip, fm.fileExists(atPath: strip) else { continue }
+            let dest = dir + "/reference/motion-\(i + 1).jpg"
+            try? fm.removeItem(atPath: dest)
+            try? fm.copyItem(atPath: strip, toPath: dest)
+        }
         let speech = spoken(project, analyses, from: start, duration: dur)
         let words = wordTimes(project, analyses, from: start, duration: dur)
         if let d = try? JSONSerialization.data(withJSONObject: words.map { ["start": ($0.0 * 1000).rounded() / 1000, "end": ($0.1 * 1000).rounded() / 1000, "word": $0.2] },
@@ -187,16 +204,28 @@ public enum GraphicStudio {
             check = try run(npx, ["--yes", hyperframes, "check", "--json"], timeout: 600, cwd: dir)
         }
 
+        // 4b. Motion gate: no bouncy, springy eases unless the brief asks for them.
+        let wanted = g.brief + " " + (g.pending ?? "") + " " + g.revisions.joined(separator: " ")
+        let eases = Motion.bouncyEases(in: dir, brief: wanted)
+        if !eases.isEmpty {
+            progress("Smoothing the motion")
+            note = try agent(dir: dir, task: "The motion is bouncy (\(eases.joined(separator: ", "))). Replace every bouncy, springy or overshooting ease with smooth ones (power2/power3/expo .out for entrances, .inOut for moves, .in for exits), keep the timing and the look, and check again.", progress: progress)
+        }
+
         // 5. The render, with transparency, at full quality.
         g.status = .rendering
         progress("Rendering")
         let version = (latestTag(git, dir) ?? 0) + 1
         let movie = dir + "/renders/v\(version).mov"
-        try? fm.removeItem(atPath: movie)
-        let r = try run(npx, ["--yes", hyperframes, "render", "--format", "mov", "--quality", "delivery", "--fps", "\(fps)",
-                              "-o", movie, "--quiet"], timeout: 1800, cwd: dir)
-        guard fm.fileExists(atPath: movie) else { throw EngineError.toolFailed("hyperframes render", r.status, String((r.stderr + r.stdout).suffix(2000))) }
-        try verify(movie, duration: dur)
+        try render(npx, dir: dir, to: movie, duration: dur)
+        // Measured too: something that grows past its size and snaps back reads as a bounce whatever the code says.
+        let pops = Motion.wantsBounce.contains(where: { wanted.lowercased().contains($0) }) ? [] : Motion.overshoots(Motion.alphaTrack(movie))
+        if !pops.isEmpty {
+            progress("Smoothing the motion")
+            note = try agent(dir: dir, task: "Measured on the render: it \(pops.joined(separator: "; ")). Make every entrance settle smoothly into place with no overshoot (smooth ease-out, no scale past 100%), keep everything else, and check again.", progress: progress)
+            progress("Rendering")
+            try render(npx, dir: dir, to: movie, duration: dur)
+        }
         progress("Compressing")
         await lighten(movie)
 
@@ -215,6 +244,103 @@ public enum GraphicStudio {
         g.message = note + (check.status == 0 ? "" : " (HyperFrames check still has warnings)")
         g.speechKey = speechKey(project, analyses, from: start, duration: dur)
         return g
+    }
+
+    static func render(_ npx: String, dir: String, to movie: String, duration: Double) throws {
+        try? FileManager.default.removeItem(atPath: movie)
+        let r = try run(npx, ["--yes", hyperframes, "render", "--format", "mov", "--quality", "delivery", "--fps", "\(fps)",
+                              "-o", movie, "--quiet"], timeout: 1800, cwd: dir)
+        guard FileManager.default.fileExists(atPath: movie) else { throw EngineError.toolFailed("hyperframes render", r.status, String((r.stderr + r.stdout).suffix(2000))) }
+        try verify(movie, duration: duration)
+    }
+
+    /// Renders the folder as it is now (after text or colour changes made by hand) as a new version.
+    public static func rerender(_ g0: Graphic, projectDir: String, progress: @escaping (String) -> Void = { _ in }) async throws -> Graphic {
+        var g = g0
+        let dir = folder(projectDir, g.id)
+        let npx = try Tools.require("npx"), git = try Tools.require("git")
+        await designers.enter()
+        defer { Task { await designers.leave() } }
+        progress("Rendering")
+        let version = (latestTag(git, dir) ?? 0) + 1
+        let movie = dir + "/renders/v\(version).mov"
+        try render(npx, dir: dir, to: movie, duration: g.duration)
+        await lighten(movie)
+        _ = try run(git, ["add", "-A"], cwd: dir)
+        _ = try run(git, ["-c", "user.name=Bang On Editor", "-c", "user.email=editor@localhost", "commit", "-q", "--allow-empty", "-m", "v\(version): changed by hand"], cwd: dir)
+        _ = try run(git, ["tag", "-f", "v\(version)"], cwd: dir)
+        g.version = version; g.movie = movie; g.needsRender = nil; g.status = .ready
+        return g
+    }
+
+    // MARK: Instant changes (no designer)
+
+    /// The words a graphic shows, as written in its files (text between tags, scripts and styles left out).
+    public static func texts(_ projectDir: String, _ id: String) -> [String] {
+        var out: [String] = []
+        for f in files(projectDir, id) {
+            guard let s = try? String(contentsOfFile: f, encoding: .utf8) else { continue }
+            let body = s.replacingOccurrences(of: "(?s)<script.*?</script>|<style.*?</style>|<!--.*?-->", with: "", options: .regularExpression)
+            let re = try! NSRegularExpression(pattern: ">([^<>]*[A-Za-z0-9][^<>]*)<")
+            for m in re.matches(in: body, range: NSRange(body.startIndex..., in: body)) {
+                let t = (body as NSString).substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !t.isEmpty, t.count < 120, !out.contains(t) { out.append(t) }
+            }
+        }
+        return out
+    }
+
+    /// The colours a graphic uses (#RRGGBB), most used first.
+    public static func colors(_ projectDir: String, _ id: String) -> [String] {
+        var count: [String: Int] = [:]
+        let re = try! NSRegularExpression(pattern: "#[0-9a-fA-F]{6}\\b")
+        for f in files(projectDir, id) {
+            guard let s = try? String(contentsOfFile: f, encoding: .utf8) else { continue }
+            for m in re.matches(in: s, range: NSRange(s.startIndex..., in: s)) { count[(s as NSString).substring(with: m.range).uppercased(), default: 0] += 1 }
+        }
+        return count.sorted { $0.value > $1.value }.map(\.key)
+    }
+
+    /// Replaces a shown text or a colour everywhere in the graphic's files. True if anything changed.
+    @discardableResult
+    public static func replace(_ projectDir: String, _ id: String, text old: String, with new: String) -> Bool {
+        guard !old.isEmpty, old != new else { return false }
+        let isColor = old.range(of: "^#[0-9a-fA-F]{6}$", options: .regularExpression) != nil
+        var changed = false
+        for f in files(projectDir, id) {
+            guard var s = try? String(contentsOfFile: f, encoding: .utf8) else { continue }
+            let before = s
+            if isColor {
+                s = s.replacingOccurrences(of: old, with: new, options: .caseInsensitive)
+            } else {
+                // Only shown text: between tags, and in data-var-text values.
+                let esc = NSRegularExpression.escapedPattern(for: old)
+                s = s.replacingOccurrences(of: ">(\\s*)\(esc)(\\s*)<", with: ">$1\(NSRegularExpression.escapedTemplate(for: new))$2<", options: .regularExpression)
+                s = s.replacingOccurrences(of: "data-var-text=\"\(old)\"", with: "data-var-text=\"\(new)\"")
+            }
+            if s != before { try? s.write(toFile: f, atomically: true, encoding: .utf8); changed = true }
+        }
+        return changed
+    }
+
+    static func files(_ projectDir: String, _ id: String) -> [String] {
+        let dir = folder(projectDir, id)
+        var out = [dir + "/index.html"]
+        if let subs = try? FileManager.default.contentsOfDirectory(atPath: dir + "/compositions") {
+            out += subs.filter { $0.hasSuffix(".html") }.sorted().map { dir + "/compositions/" + $0 }
+        }
+        return out.filter { FileManager.default.fileExists(atPath: $0) }
+    }
+
+    /// Where the HyperFrames runtime script is (to play graphics live in the editor), if installed.
+    public static func runtimeScript() -> String? {
+        if let b = Bundle.main.path(forResource: "hyperframe.runtime.iife", ofType: "js") { return b }
+        let base = NSHomeDirectory() + "/.npm/_npx"
+        guard let dirs = try? FileManager.default.contentsOfDirectory(atPath: base) else { return nil }
+        let found = dirs.map { base + "/" + $0 + "/node_modules/hyperframes/dist/hyperframe.runtime.iife.js" }
+            .filter { FileManager.default.fileExists(atPath: $0) }
+        return found.max { ((try? FileManager.default.attributesOfItem(atPath: $0)[.modificationDate] as? Date) ?? .distantPast) ?? .distantPast
+            < ((try? FileManager.default.attributesOfItem(atPath: $1)[.modificationDate] as? Date) ?? .distantPast) ?? .distantPast }
     }
 
     // MARK: The agent
@@ -238,13 +364,21 @@ public enum GraphicStudio {
         - Fonts: bundled ones by name, any other through @font-face to a file in assets/fonts/.
         - Keep text inside title-safe, readable at phone size, and off faces unless the brief wants it over them.
 
+        MOTION (this editor's house rule; the editor rejected bouncy graphics as childish)
+        - Smooth and premium: power2/power3/expo/sine eases (.out to enter, .inOut to move, .in to leave). NO back, \
+        elastic, bounce, wiggle or any overshoot, no scale past 100%, unless the brief explicitly asks for bounce.
+        - Unhurried: entrances and exits 0.4–0.8 s, small staggers (0.03–0.08 s), and let it hold still and readable.
+        - Fewer, deliberate moves beat lots of little ones. Clean type, generous spacing.
+        - If reference/motion-N.jpg strips exist, they show a reference's entrances frame by frame (left to right, top \
+        to bottom, 1/15 s apart): copy that motion — the distance, speed and how it settles.
+
         LOOP: write → `npx --yes \(hyperframes) lint` → `npx --yes \(hyperframes) check --json` until clean → \
         `bash review.sh` → Read review/sheet.jpg (your graphic over the real footage at six moments, times printed) → \
         fix anything unreadable, clipped, badly timed against the speech, off-brief or simply not good enough. \
         The sheet only shows six moments, so also look at every entrance, word landing and exit up close with \
         `npx --yes \(hyperframes) snapshot --at <t1,t2,…>` (several frames 1/30 s apart through each move): no letters or \
         words may touch or overlap each other on ANY frame unless the design means it, nothing may pop or vanish for \
-        one frame, and exits must be as clean as entrances. Review at least once and at most four times. Don't run preview or render yourself (review.sh renders a draft).
+        one frame, and exits must be as clean as entrances. Work fast: review once, and a second time only if something is broken. Don't run preview or render yourself (review.sh renders a draft).
         End with ONE line saying what you made.
         """
         let allowed = ["Read", "Write", "Edit", "Glob", "Grep", "Skill",
@@ -349,6 +483,10 @@ public enum GraphicStudio {
             placement, how busy it is) and match that style, unless the brief asks for something else.
             \(r.designBrief)
             """
+            if let ents = r.entrances, !ents.isEmpty {
+                s += "\n\nHow its on-screen text moves (measured at 30 fps; strips in reference/motion-N.jpg):\n"
+                    + ents.enumerated().map { "- motion-\($0.offset + 1): " + $0.element.summary }.joined(separator: "\n")
+            }
         }
         return s
     }

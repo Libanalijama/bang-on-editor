@@ -45,11 +45,18 @@ func runChat(_ args: [String]) {
     }
     if let refPath = opt("--reference") {
         // Measures a reference video and matches the edit to it.
-        let path = URL(fileURLWithPath: refPath).standardizedFileURL.path
+        let refFile = URL(fileURLWithPath: refPath).standardizedFileURL.path
         let secs = opt("--reference-seconds").flatMap(Double.init) ?? 360
         let t = Date()
         do {
-            let ref = try StyleAnalyzer.analyze(path: path, workDir: dir + "/reference-style", seconds: secs) { print("…", $0) }
+            var ref = try StyleAnalyzer.analyze(path: refFile, workDir: dir + "/reference-style", seconds: secs) { print("…", $0) }
+            // How its text moves, measured frame by frame.
+            let sema = DispatchSemaphore(value: 0)
+            var ent: [Motion.Entrance] = []
+            Task { ent = await Motion.referenceEntrances(refFile, workDir: dir + "/reference-style/motion", seconds: min(secs, 180)); sema.signal() }
+            sema.wait()
+            ref.entrances = ent
+            for e in ent { print("MOTION", e.summary) }
             print(String(format: "REFERENCE %@ (%.0fs read in %.0fs): %@", ref.name, ref.analysedSeconds, Date().timeIntervalSince(t), ref.measured))
             print("LOOK", ref.summary)
             print("CAPTIONS", ref.captions); print("GRAPHICS", ref.graphics); print("COLOR", ref.color); print("MUSIC", ref.music)
@@ -76,6 +83,7 @@ func runChat(_ args: [String]) {
     turn.mode = answer.mode
     let before = project.duration
     var jobs: [String] = []
+    var matchCams = false
     print(String(format: "[%@ · %.1fs · mode %@]", answer.provider, secs, answer.mode))
     print("REPLY  \(answer.reply)")
     if answer.mode == "apply" {
@@ -92,6 +100,7 @@ func runChat(_ args: [String]) {
             project = out.project
             turn.applied = out.applied
             jobs = out.graphicJobs
+            matchCams = out.matchCameras
         }
         if let s = out.seekWord { print("SEEK   word \(s) “\(StoryWords(project, analyses).entries[s].word.text)”") }
         for r in out.rejected { print("SKIPPED \(r)") }
@@ -127,6 +136,15 @@ func runChat(_ args: [String]) {
         for id in Set(project.clips.map(\.videoAsset)) { if let m = project.asset(id) { faces[id] = try? analyzer.faces(m) } }
         Punches.aim(&project, faces: faces)
         print("AIMED  \(project.punches.filter { $0.cx != 0.5 || $0.cy != 0.4 }.count) zooms at the speaker")
+        try? enc.encode(project).write(to: URL(fileURLWithPath: path))
+    }
+    if matchCams {
+        let sema = DispatchSemaphore(value: 0), snap = project
+        var cams: [String: ColorGrade.CameraMatch] = [:]
+        Task { cams = await CameraMatcher.match(snap); sema.signal() }
+        sema.wait()
+        project.grade.cameras = cams
+        for (id, m) in cams { print(String(format: "CAMERA %@: gains %.2f %.2f %.2f, exposure %+.2f", project.asset(id)?.fileName ?? id, m.r, m.g, m.b, m.exposure)) }
         try? enc.encode(project).write(to: URL(fileURLWithPath: path))
     }
     if !jobs.isEmpty {
@@ -170,15 +188,27 @@ func runChat(_ args: [String]) {
         try? enc.encode(project).write(to: URL(fileURLWithPath: path))
     }
     if let out = opt("--export") {
+        // Graphics changed by hand (text, colours) are rendered again first.
+        for (i, g) in project.graphics.enumerated() where g.needsRender == true {
+            let sema = DispatchSemaphore(value: 0), gg = g
+            var r = g
+            Task { do { r = try await GraphicStudio.rerender(gg, projectDir: dir) } catch { print("RERENDER FAILED", gg.label, error.localizedDescription) }; sema.signal() }
+            sema.wait()
+            project.graphics[i] = r
+            print("RERENDERED \(r.label) v\(r.version)")
+        }
         // Renders the edit (movie + OTIO) to check what the timeline really plays.
         let sema = DispatchSemaphore(value: 0)
         let proj = project
         Task {
             do {
-                let note = try await Exporter.exportMovie(proj, to: out, preset: .h264High, speech: Sound.speech(proj, analyses)) { _ in }
-                try Exporter.writeOTIO(proj, to: (out as NSString).deletingPathExtension + ".otio")
-                try Captions.srt(Captions.cues(proj, analyses)).write(toFile: (out as NSString).deletingPathExtension + ".srt", atomically: true, encoding: .utf8)
-                print("EXPORTED \(out) (+ .otio, .srt)\(note.map { " — " + $0 } ?? "")")
+                let cues = Captions.subtitleCues(proj, analyses)
+                let note = try await Exporter.exportMovie(proj, to: out, preset: .h264High, speech: Sound.speech(proj, analyses), subtitles: cues) { _ in }
+                let stem = (out as NSString).deletingPathExtension
+                try Exporter.writeOTIO(proj, to: stem + ".otio")
+                try PremiereXML.write(proj, to: stem + ".xml")
+                try Captions.srt(cues).write(toFile: stem + ".srt", atomically: true, encoding: .utf8)
+                print("EXPORTED \(out) (+ .otio, Premiere .xml, .srt)\(note.map { " — " + $0 } ?? "")")
             } catch { print("EXPORT FAILED \(error.localizedDescription)") }
             sema.signal()
         }

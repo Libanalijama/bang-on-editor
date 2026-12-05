@@ -27,6 +27,8 @@ public struct ReferenceStyle: Codable, Equatable {
     public var punchZoom = 1.15
     /// Frames of the reference (full size) the graphics designer gets to look at.
     public var frames: [String] = []
+    /// How its on-screen text moves in (measured at 30 fps), with frame strips for the designer.
+    public var entrances: [Motion.Entrance]?
     public var name: String { (path as NSString).lastPathComponent }
 
     public init(path: String, analysedSeconds: Double, cutsPerMinute: Double, medianShot: Double, shortShot: Double, longShot: Double) {

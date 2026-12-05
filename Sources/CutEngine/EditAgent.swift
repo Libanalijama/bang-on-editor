@@ -88,6 +88,19 @@ public enum EditAgent {
         public var duck: Double?
         public var lufs: Double?
         public var zoom: Double?
+        // subtitles / fix_word / grade
+        public var word: String?
+        public var fix: String?
+        public var size: Double?
+        public var look: String?
+        public var exposure: Double?
+        public var contrast: Double?
+        public var saturation: Double?
+        public var warmth: Double?
+        public var tint: Double?
+        public var vignette: Double?
+        public var lut: String?
+        public var kind: String?       // sfx from the library
         public init(op: String, from: Int? = nil, to: Int? = nil, id: String? = nil, pacing: String? = nil, index: Int? = nil,
                     note: String? = nil, take: Int? = nil, clip: Int? = nil, order: [Int]? = nil, angle: Int? = nil,
                     seconds: Double? = nil, start: Double? = nil, brief: String? = nil, label: String? = nil,
@@ -121,6 +134,7 @@ public enum EditAgent {
         public var previewAt: Double?         // source time of the first change
         public var previewAsset: String?      // …in this clip
         public var graphicJobs: [String] = [] // graphics to design or change now (ids); slow, so the caller runs them
+        public var matchCameras = false       // measure the cameras and match them (slow, so the caller runs it)
     }
 
     // MARK: Ask
@@ -271,6 +285,10 @@ public enum EditAgent {
             timeline.append("SOUND FILES (music / effects to use): " + p.soundFiles.enumerated().map {
                 "\($0.offset + 1). \($0.element.name) (\(String(format: "%.1fs", $0.element.duration)))" }.joined(separator: "; "))
         }
+        let lib = SoundLibrary.cached()
+        if !lib.entries.isEmpty {
+            timeline.append("SOUND EFFECTS LIBRARY (real recordings on this Mac; place by kind): " + lib.counts.map { "\($0.0) (\($0.1))" }.joined(separator: ", "))
+        }
         let placedS = Dictionary(uniqueKeysWithValues: p.placedSounds.map { ($0.sound.id, $0.start) })
         for (k, s) in p.sounds.enumerated() {
             let at = wordAt(s.anchorAsset, s.anchorSource).map { "word \($0)" } ?? "?"
@@ -372,12 +390,25 @@ public enum EditAgent {
         graphic ("bigger", "make it yellow", "slower in", "say X instead"); seconds only to change its length.
         - {"op":"move_graphic","id":"g2","index":N}: move a graphic to start at word N. {"op":"remove_graphic","id":"g2"}
         - {"op":"brand","font":"…","colors":["#RRGGBB",…],"style":"house style notes"}: the house look every new graphic starts from.
-        - {"op":"captions","brief":"the caption style","from":A,"to":B}: designed captions for words A..B (leave out \
-        from/to for the whole edit). Same designer as graphics, so any style: MrBeast/Hormozi word-by-word pop, \
-        karaoke highlight, Nico-style, clean subtitles. Describe font feel, colours, size, position, how words appear.
+        - {"op":"subtitles","size":0.045}: plain subtitles for the whole edit: white text with a soft shadow, centred \
+        low in one fixed place, no animation, instant. THE DEFAULT for "captions" or "subtitles". size = text height \
+        as a share of the frame (0.035 small … 0.06 big). {"op":"remove_subtitles"} takes them off.
+        - {"op":"fix_word","word":"Raphae","fix":"Raphael"}: correct how a word is spelled in the subtitles and the \
+        .srt (every time it appears). Use it when the transcript misheard a name or word.
+        - {"op":"captions","brief":"the caption style","from":A,"to":B}: DESIGNED, animated captions by the motion \
+        designer (word-by-word pop, karaoke highlight…). ONLY when the editor explicitly asks for styled or animated \
+        captions; otherwise use subtitles.
+        - {"op":"grade","look":"natural|warm|cool|cinematic|punchy|moody|bw|none","exposure":E,"contrast":C,\
+        "saturation":S,"warmth":W,"tint":T,"vignette":V,"lut":"/path/to/file.cube"}: colour grade of the story footage \
+        (not B-roll or graphics). look sets a starting point; the numbers then adjust it (exposure in stops, -1…1; \
+        contrast and saturation 1 = as shot; warmth -2 cool … +2 warm; vignette 0…1). Give only what changes: \
+        "a bit warmer" = {"op":"grade","warmth":0.5} adds to the current grade. "none" removes the grade.
+        - {"op":"match_cameras"}: make every camera angle match the first one's colour and brightness.
         - {"op":"music","clip":N,"from":A,"to":B,"db":D}: lay sound file N as music from word A to word B (leave \
         out from/to for the whole edit). It dips under speech by itself. db = its level between lines (default -6).
-        - {"op":"sfx","clip":N,"index":W,"db":D}: sound file N as a sound effect starting at word W (default -3 dB).
+        - {"op":"sfx","clip":N,"index":W,"db":D}: sound file N as a sound effect starting at word W (default -3 dB). \
+        Or {"op":"sfx","kind":"whoosh","index":W,"db":D} to take one from the SOUND EFFECTS LIBRARY by kind (a \
+        different file each time). Use effects with taste: on graphic entrances, reveals and real hits, not every cut.
         - {"op":"sound_level","id":"s2","db":D,"duck":X}: change a sound's level and/or how far it dips under speech.
         - {"op":"remove_sound","id":"s2"}
         - {"op":"punch_ins","seconds":S,"zoom":Z,"style":"smooth|cut|push"}: zooms on the talking shots (the same \
@@ -391,10 +422,11 @@ public enum EditAgent {
         HOW TO DECIDE:
         - A request for a "highly edited", "YouTube", "MrBeast", "Nico", "viral" or "make it pop" edit is a full pass, \
         in ONE answer: tighten the pacing, punch_ins (cut style ~every 2-3s for MrBeast energy; smooth ~4s for calmer), \
-        captions in that creator's style for the whole edit, and 4-8 graphics on the moments that matter (the hook in \
-        the first seconds, every number or claim, reveals, jokes, lists, names), each brief written like a top motion \
-        designer would (fluid GSAP motion: overshoot, squash and stretch, staggered letters, kinetic type timed to the \
-        words). Add music and sound effects (whoosh/pop on graphic hits) if SOUND FILES are listed. Graphics must not \
+        plain subtitles for the whole edit (designed captions only if they asked for a caption style), a subtle grade \
+        (natural or punchy) and match_cameras when there are several angles, and 4-8 graphics on the moments that \
+        matter (the hook in the first seconds, every number or claim, reveals, jokes, lists, names), each brief written \
+        like a top motion designer would: smooth, premium motion (eased glides and fades, 0.4-0.8 s moves, nothing \
+        bouncy, springy or childish), clean bold type, timed to the words. Add music and sound effects (whoosh on graphic entrances, a hit on big reveals) from SOUND FILES or the SOUND EFFECTS LIBRARY. Graphics must not \
         overlap each other or the captions' area at the same time; leave the captions the bottom third.
         - The project state above (footage, cuts, TIMELINE EXTRAS) is the truth. If the conversation mentions a \
         graphic, B-roll or change that isn't listed there, it was undone or failed: make it again, don't say it's there.
@@ -414,8 +446,8 @@ public enum EditAgent {
         playhead doesn't settle it: offer each place as a short option (2–4 options, a few words each, quoting the \
         line). Never cut more than they named to dodge the choice. Also ask when the request could mean edits that are \
         really different and a wrong guess would cost them. Otherwise act, and state any assumption in the reply.
-        - You can't yet do graphics, music, captions, colour, multicam or B-roll. If asked, say so plainly in one \
-        sentence (mode "answer") and offer what you can do instead.
+        - You can't change who appears in shot, generate new footage, or fetch sound files that aren't listed. If \
+        asked, say so plainly in one sentence (mode "answer") and offer what you can do instead.
         - A remove_words or restore_words range may run across clips; it applies to each clip's part.
         - Use only word indices, cut ids, take ids and clip numbers that exist above. Never invent text.
 
@@ -443,6 +475,8 @@ public enum EditAgent {
             case "marker": return "marker at \(o.index ?? -1)"
             case "music", "sfx": return "\(o.op) file \(o.clip ?? -1)"
             case "captions": return "captions"
+            case "grade": return "grade \(o.look ?? "")"
+            case "fix_word": return "fix_word \(o.word ?? "")"
             case "remove_sound", "sound_level": return "\(o.op) \(o.id ?? "?")"
             case "loudness": return "loudness \(o.lufs ?? 0)"
             case "punch_ins": return "punch_ins \(o.zoom ?? 1.15)"
@@ -477,6 +511,7 @@ public enum EditAgent {
         var p = project
         var applied: [String] = [], rejected: [String] = []
         var jobs: [String] = []
+        var matchCameras = false
         var seek: Int?
         var undo = false
         let sw = StoryWords(project, an)
@@ -495,7 +530,8 @@ public enum EditAgent {
         }
         var firstAt: (String, Double)?
         func mark(_ asset: String, _ t: Double) { if firstAt == nil { firstAt = (asset, t) } }
-        for o in ops {
+        for o0 in ops {
+            var o = o0
             let before = p.duration
             switch o.op {
             case "remove_words":
@@ -689,6 +725,13 @@ public enum EditAgent {
                 mark(first.assetId, first.word.start)
                 applied.append(String(format: "Designing captions g%d for words %d–%d (%.1fs)", p.graphics.count, fi, li, g.duration))
             case "music", "sfx":
+                if o.op == "sfx", o.clip == nil, let want = o.kind {
+                    // From the library: a real recording of that kind, not one already in the edit.
+                    let used = Set(p.sounds.map(\.path))
+                    guard let e = SoundLibrary.cached().pick(want, avoiding: used) else { rejected.append("sfx: no \(want) in the library"); continue }
+                    if !p.soundFiles.contains(where: { $0.path == e.path }) { p.soundFiles.append(SoundFile(path: e.path, duration: e.duration)) }
+                    o.clip = (p.soundFiles.firstIndex { $0.path == e.path } ?? 0) + 1
+                }
                 guard let k = o.clip, k >= 1, k <= p.soundFiles.count else { rejected.append("\(o.op): needs a sound file number"); continue }
                 let f = p.soundFiles[k - 1]
                 let kind: SoundClip.Kind = o.op == "music" ? .music : .sfx
@@ -731,6 +774,46 @@ public enum EditAgent {
                     p.punches = Punches.plan(p, an, every: max(0.8, o.seconds ?? 3), zoom: min(1.6, z), motion: motion)
                     applied.append(String(format: "%d punch-ins about every %.1fs (%.0f%%)", p.punches.count, max(0.8, o.seconds ?? 3), (min(1.6, z) - 1) * 100))
                 }
+            case "subtitles":
+                var st = p.subtitles ?? Subtitles()
+                if let z = o.size { st.size = max(0.025, min(0.09, z)) }
+                p.subtitles = st
+                applied.append(String(format: "Plain subtitles for the whole edit (text %.1f%% of the frame height)", st.size * 100))
+            case "remove_subtitles":
+                p.subtitles = nil
+                applied.append("Subtitles off")
+            case "fix_word":
+                guard let w = o.word?.trimmingCharacters(in: .whitespaces), !w.isEmpty, let to = o.fix?.trimmingCharacters(in: .whitespaces), !to.isEmpty else {
+                    rejected.append("fix_word: needs word and fix"); continue
+                }
+                p.wordFixes[w] = to
+                applied.append("“\(w)” is spelled “\(to)” in the subtitles and the .srt")
+            case "grade":
+                var g = p.grade
+                if let l = o.look {
+                    guard let base = ColorGrade.look(l) else { rejected.append("grade: unknown look \(l)"); continue }
+                    let cams = g.cameras, lut = g.lut
+                    g = base; g.cameras = cams; g.lut = lut
+                }
+                if let x = o.exposure { g.exposure = max(-2, min(2, g.exposure + x)) }
+                if let x = o.contrast { g.contrast = max(0.5, min(1.6, x)) }
+                if let x = o.saturation { g.saturation = max(0, min(2, x)) }
+                if let x = o.warmth { g.warmth = max(-3, min(3, g.warmth + x)) }
+                if let x = o.tint { g.tint = max(-3, min(3, g.tint + x)) }
+                if let x = o.vignette { g.vignette = max(0, min(1, x)) }
+                if let x = o.lut {
+                    if x.isEmpty || x == "none" { g.lut = nil }
+                    else if FileManager.default.fileExists(atPath: x), LUT.load(x) != nil { g.lut = x }
+                    else { rejected.append("grade: can't read the LUT \(x)") }
+                }
+                p.grade = g
+                applied.append(g.isActive ? String(format: "Grade: exposure %+.2f, contrast %.2f, saturation %.2f, warmth %+.1f%@%@",
+                                                   g.exposure, g.contrast, g.saturation, g.warmth, g.vignette > 0 ? String(format: ", vignette %.1f", g.vignette) : "",
+                                                   g.lut.map { ", LUT " + ($0 as NSString).lastPathComponent } ?? "")
+                                          : "Grade removed")
+            case "match_cameras":
+                matchCameras = true
+                applied.append("Matching the camera angles' colour")
             case "match_reference":
                 guard let r = p.reference else { rejected.append("match_reference: no reference video"); continue }
                 applied += StyleMatch.apply(r, to: &p, an)
@@ -752,6 +835,7 @@ public enum EditAgent {
         var outcome = Outcome(project: p, applied: applied, rejected: rejected, seekWord: seek, undo: undo,
                               previewAt: firstAt?.1, previewAsset: firstAt?.0)
         outcome.graphicJobs = jobs.filter { id in p.graphics.contains { $0.id == id } }
+        outcome.matchCameras = matchCameras
         return outcome
     }
 

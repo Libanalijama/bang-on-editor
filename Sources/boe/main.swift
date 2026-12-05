@@ -7,6 +7,14 @@ import Foundation
 
 let args = CommandLine.arguments
 if args.count > 1 && args[1] == "chat" { runChat(args); exit(0) }
+if args.count > 1 && args[1] == "sounds" {
+    // boe sounds [folder…]: scans the sound-effects library (Downloads, Music and any folders given) and lists it.
+    let t = Date()
+    let lib = SoundLibrary.load(rescan: true, extraFolders: args.dropFirst(2).map { URL(fileURLWithPath: $0).standardizedFileURL.path })
+    print(String(format: "%d sound effects in %.1fs: ", lib.entries.count, Date().timeIntervalSince(t)) + lib.counts.map { "\($0.0) \($0.1)" }.joined(separator: ", "))
+    for k in lib.counts.map(\.0) { if let e = lib.pick(k, avoiding: []) { print("  \(k): e.g. \(e.name) (\(String(format: "%.1fs", e.duration)))") } }
+    exit(0)
+}
 if args.count > 2 && args[1] == "proxies" {
     // boe proxies <project.json>: makes playback proxies for big footage, two at a time, and records them.
     let path = URL(fileURLWithPath: args[2]).standardizedFileURL.path, dir = (path as NSString).deletingLastPathComponent

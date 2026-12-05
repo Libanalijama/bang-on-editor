@@ -9,6 +9,11 @@ cd "$ROOT"
 swift build -c release --scratch-path "$BUILD" --product BangOnEditor
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BUILD/release/BangOnEditor" "$APP/Contents/MacOS/BangOnEditor"
+# The HyperFrames runtime, so graphics play live in the editor (fetched once with npx if missing).
+RT=$(ls -t "$HOME"/.npm/_npx/*/node_modules/hyperframes/dist/hyperframe.runtime.iife.js 2>/dev/null | head -1 || true)
+if [ -z "$RT" ]; then npx --yes hyperframes@0.9.67 --version >/dev/null 2>&1 || true
+  RT=$(ls -t "$HOME"/.npm/_npx/*/node_modules/hyperframes/dist/hyperframe.runtime.iife.js 2>/dev/null | head -1 || true); fi
+[ -n "$RT" ] && cp "$RT" "$APP/Contents/Resources/hyperframe.runtime.iife.js"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

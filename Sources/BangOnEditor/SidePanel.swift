@@ -378,6 +378,9 @@ struct GraphicInspector: View {
                         Button("Update to the Edit") { store.updateGraphicToEdit(g.id) }
                     }
                 }
+                if step == nil, g.status == .ready || g.needsRender == true {
+                    InstantEdits(store: store, g: g)
+                }
                 DisclosureGroup("Brief") {
                     ScrollView { Text(([g.brief] + g.revisions.map { "Then: " + $0 }).joined(separator: "\n\n")).textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 120)
@@ -481,14 +484,20 @@ struct CaptionsSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Captions for the whole edit").font(.headline)
-            Text("Describe the style: e.g. MrBeast — big bold white words with a black outline, one or two words at a time, the spoken word pops yellow. Or clean lower-third subtitles. Every word is timed to the speech. A plain .srt file is always written next to exported movies too.")
+            Text("Subtitles").font(.headline)
+            Text("Plain subtitles: white text with a soft shadow, centred low in one place, no animation. They appear at once and can be corrected word by word (right-click a word in the transcript, or ask: “Raphae is spelled Raphael”).")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            TextEditor(text: $brief).font(.body).frame(minHeight: 100).border(Color.secondary.opacity(0.3))
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Design Captions") { store.addCaptions(brief: brief); dismiss() }.keyboardShortcut(.defaultAction)
+                Button("Add Plain Subtitles") { store.setSubtitles(true); dismiss() }.keyboardShortcut(.defaultAction)
+            }
+            Divider()
+            DisclosureGroup("Designed, animated captions instead") {
+                Text("Describe a style and the motion designer builds it (takes minutes). Only if you want styled captions.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                TextEditor(text: $brief).font(.body).frame(minHeight: 80).border(Color.secondary.opacity(0.3))
+                HStack { Spacer(); Button("Design Captions") { store.addCaptions(brief: brief); dismiss() }.disabled(brief.trimmingCharacters(in: .whitespaces).isEmpty) }
             }
         }
         .padding(16)
@@ -526,5 +535,127 @@ struct VersionsSheet: View {
         }
         .padding(16)
         .frame(width: 420)
+    }
+}
+
+
+/// Changes that show at once, without the designer: the words it shows, its colours, where it sits and how big.
+struct InstantEdits: View {
+    @ObservedObject var store: EditorStore
+    let g: Graphic
+    @State private var texts: [String] = []
+    @State private var edited: [String: String] = [:]
+    @State private var colors: [String] = []
+
+    var body: some View {
+        DisclosureGroup("Quick changes (instant)") {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(texts, id: \.self) { t in
+                    TextField("", text: Binding(get: { edited[t] ?? t }, set: { edited[t] = $0 }))
+                        .onSubmit { commit(t) }
+                }
+                if !colors.isEmpty {
+                    HStack {
+                        Text("Colours").foregroundStyle(.secondary)
+                        ForEach(colors.prefix(6), id: \.self) { c in
+                            ColorPicker("", selection: Binding(get: { Color(hex: c) }, set: { new in
+                                if let h = new.hex, h != c { store.replaceInGraphic(g.id, c, h); reload() }
+                            }), supportsOpacity: false).labelsHidden()
+                        }
+                    }
+                }
+                let n = g.nudge ?? Graphic.Nudge()
+                HStack {
+                    Text("Size").foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
+                    Slider(value: Binding(get: { n.scale }, set: { store.nudgeGraphic(g.id, scale: $0) }), in: 0.5...1.6)
+                }
+                HStack {
+                    Text("Across").foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
+                    Slider(value: Binding(get: { n.x }, set: { store.nudgeGraphic(g.id, x: $0) }), in: -0.4...0.4)
+                }
+                HStack {
+                    Text("Up/down").foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
+                    Slider(value: Binding(get: { n.y }, set: { store.nudgeGraphic(g.id, y: $0) }), in: -0.4...0.4)
+                }
+                if g.needsRender == true { Text("Changed by hand: rendered again when you export.").font(.caption).foregroundStyle(.secondary) }
+                if !store.liveGraphicIDs.contains(g.id) {
+                    Text("Text and colour changes show once it's rendered (live preview needs the HyperFrames runtime).").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .onAppear(perform: reload)
+        .onChange(of: g.id) { _, _ in reload() }
+    }
+
+    func reload() { texts = store.graphicTexts(g.id); colors = store.graphicColors(g.id); edited = [:] }
+    func commit(_ t: String) {
+        guard let new = edited[t], new != t, !new.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        store.replaceInGraphic(g.id, t, new)
+        reload()
+    }
+}
+
+/// The colour grade of the story footage: looks, sliders, a LUT and camera matching. Changes show live.
+struct ColorSheet: View {
+    @ObservedObject var store: EditorStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var started = false
+
+    var body: some View {
+        let g = store.project?.grade ?? ColorGrade()
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Colour").font(.headline)
+            HStack {
+                ForEach(["natural", "warm", "cool", "cinematic", "punchy", "moody", "bw", "none"], id: \.self) { l in
+                    Button(l == "bw" ? "B&W" : l.capitalized) { store.applyLook(l) }
+                }
+            }.controlSize(.small)
+            slider("Exposure", g.exposure, -1.5...1.5) { var x = g; x.exposure = $0; return x }
+            slider("Contrast", g.contrast, 0.7...1.4) { var x = g; x.contrast = $0; return x }
+            slider("Saturation", g.saturation, 0...1.8) { var x = g; x.saturation = $0; return x }
+            slider("Warmth", g.warmth, -2.5...2.5) { var x = g; x.warmth = $0; return x }
+            slider("Tint", g.tint, -2...2) { var x = g; x.tint = $0; return x }
+            slider("Vignette", g.vignette, 0...1) { var x = g; x.vignette = $0; return x }
+            HStack {
+                Button("LUT…") { store.chooseLUT() }
+                if let lut = g.lut {
+                    Text((lut as NSString).lastPathComponent).lineLimit(1).foregroundStyle(.secondary)
+                    slider("Amount", g.lutAmount, 0...1) { var x = g; x.lutAmount = $0; return x }
+                    Button("Remove") { var x = g; x.lut = nil; store.setGrade(x, undo: true) }
+                }
+            }
+            HStack {
+                Button("Match Cameras") { store.matchCameras() }
+                    .help("Brings every camera angle to the first one's colour and brightness")
+                if !g.cameras.isEmpty {
+                    Text("\(g.cameras.count + 1) cameras matched").foregroundStyle(.secondary)
+                    Button("Undo Match") { var x = g; x.cameras = [:]; store.setGrade(x, undo: true) }
+                }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+            Text("Graded: the main footage. B-roll, graphics and subtitles keep their own colours.").font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(16)
+        .frame(width: 560)
+    }
+
+    func slider(_ name: String, _ value: Double, _ range: ClosedRange<Double>, _ make: @escaping (Double) -> ColorGrade) -> some View {
+        HStack {
+            Text(name).frame(width: 72, alignment: .leading)
+            Slider(value: Binding(get: { value }, set: { store.setGrade(make($0), undo: !started); started = true }), in: range)
+            Text(String(format: "%.2f", value)).monospacedDigit().foregroundStyle(.secondary).frame(width: 44)
+        }
+    }
+}
+
+extension Color {
+    init(hex: String) {
+        let v = UInt64(hex.dropFirst(), radix: 16) ?? 0
+        self.init(red: Double((v >> 16) & 255) / 255, green: Double((v >> 8) & 255) / 255, blue: Double(v & 255) / 255)
+    }
+    var hex: String? {
+        guard let c = NSColor(self).usingColorSpace(.sRGB) else { return nil }
+        return String(format: "#%02X%02X%02X", Int((c.redComponent * 255).rounded()), Int((c.greenComponent * 255).rounded()), Int((c.blueComponent * 255).rounded()))
     }
 }

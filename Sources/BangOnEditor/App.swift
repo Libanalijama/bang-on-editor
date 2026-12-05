@@ -42,6 +42,7 @@ struct BangOnEditorApp: App {
                 Divider()
                 Button("Project Versions…") { store.showVersions = true }.disabled(store.project == nil)
                 Toggle("Play from Proxies", isOn: $store.useProxies)
+                Toggle("Play Graphics Live (instant changes)", isOn: $store.liveGraphics)
             }
             CommandGroup(replacing: .undoRedo) {
                 Button("Undo") { store.undo() }.keyboardShortcut("z").disabled(!store.canUndo)
@@ -71,14 +72,18 @@ struct BangOnEditorApp: App {
                 Divider()
                 Button("Add Music at Playhead…") { store.chooseSound(.music) }.keyboardShortcut("m", modifiers: [.command, .shift])
                 Button("Add Sound Effect at Playhead…") { store.chooseSound(.sfx) }.keyboardShortcut("k", modifiers: [.command, .shift])
-                Button("Add Captions…") { store.showCaptions = true }.keyboardShortcut("c", modifiers: [.command, .shift])
+                Toggle("Subtitles", isOn: Binding(get: { store.project?.subtitles != nil }, set: { store.setSubtitles($0) }))
+                    .keyboardShortcut("c", modifiers: [.command, .shift]).disabled(store.project == nil)
+                Button("Captions…") { store.showCaptions = true }.disabled(store.project == nil)
+                Button("Colour…") { store.showColor = true }.keyboardShortcut("l", modifiers: [.command, .shift]).disabled(store.project == nil)
                 Button("Match a Reference Video…") { store.chooseReference() }.disabled(store.project == nil || store.busy)
                 Button("Remove Selected Sound  (⌫)") { store.removeSelectedSound() }.disabled(store.selectedSoundID == nil)
             }
             CommandMenu("Export") {
                 Button("Movie — HEVC, full resolution…") { store.exportMovie(.hevcHigh) }.keyboardShortcut("e")
                 Button("Movie — ProRes 422 master…") { store.exportMovie(.proResMaster) }
-                Button("Timeline for Resolve / Premiere (OTIO)…") { store.exportTimeline() }
+                Button("Timeline for Premiere / Resolve (XML)…") { store.exportPremiere() }
+                Button("Timeline for Resolve (OTIO)…") { store.exportTimeline() }
                 Divider()
                 Toggle("Bring Loudness to −14 LUFS (YouTube)", isOn: Binding(get: { store.project?.mix.loudness != nil },
                                                                             set: { store.setLoudness($0 ? -14 : nil) }))
@@ -106,10 +111,24 @@ struct ContentView: View {
                                     .allowsHitTesting(false)
                             }
                         }
+                        .overlay {
+                            GeometryReader { geo in
+                                let rs = store.renderSize
+                                let k = min(geo.size.width / max(1, rs.width), geo.size.height / max(1, rs.height))
+                                let rect = CGRect(x: (geo.size.width - rs.width * k) / 2, y: (geo.size.height - rs.height * k) / 2,
+                                                  width: rs.width * k, height: rs.height * k)
+                                ZStack {
+                                    LiveGraphicsLayer(store: store, videoRect: rect)
+                                    SubtitleOverlay(store: store, videoRect: rect)
+                                }
+                            }
+                            .allowsHitTesting(false)
+                        }
                         .overlay { if store.project == nil { emptyState } }
                         .sheet(isPresented: $store.showNewGraphic) { NewGraphicSheet(store: store) }
                 .sheet(isPresented: $store.showCaptions) { CaptionsSheet(store: store) }
                 .sheet(isPresented: $store.showVersions) { VersionsSheet(store: store) }
+                .sheet(isPresented: $store.showColor) { ColorSheet(store: store) }
                     transport
                 }
                 .frame(minWidth: 640)
