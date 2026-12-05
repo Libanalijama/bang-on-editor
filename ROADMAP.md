@@ -217,6 +217,8 @@ made from scratch for each request, able to copy any creator's style. Rebuilt:
   integrated, −1.0 dB peak; 77-line SRT. 42 tests pass (5 new for sound and captions).
 
 ### Stage 7 gaps (honest)
+- Styled (designed) captions use the same design agent as Stage 6 graphics, but I haven't run a full-length
+  captions design yet: the first one will take several minutes and is the real test.
 - Ducking is checked by unit tests on the volume curve, not by measuring the music level in the real export
   (the music and dialogue are mixed by then). Have a listen to s7.mov.
 - I couldn't look at the new A2 lane in the running app (screen access wasn't approved while you were away);
