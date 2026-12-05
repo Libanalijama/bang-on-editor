@@ -162,8 +162,11 @@ public enum EditAgent {
     static func callModel(_ provider: String, _ prompt: String) throws -> String {
         if provider == "claude" {
             guard let claude = Tools.find("claude") else { throw EngineError.toolMissing("claude") }
-            let r = try run(claude, ["-p", "--output-format", "text", "--tools", ""], stdin: prompt, timeout: 180, cwd: NSTemporaryDirectory())
-            guard r.status == 0 else { throw EngineError.toolFailed("claude", r.status, r.stderr) }
+            // A full pass (a reference matched, a dozen graphics briefed) can take several minutes to write.
+            let t0 = Date()
+            let r = try run(claude, ["-p", "--output-format", "text", "--tools", ""], stdin: prompt, timeout: 600, cwd: NSTemporaryDirectory())
+            if r.status != 0, Date().timeIntervalSince(t0) > 595 { throw EngineError.other("claude took longer than 10 minutes") }
+            guard r.status == 0 else { throw EngineError.toolFailed("claude", r.status, String((r.stderr + r.stdout).suffix(800))) }
             return r.stdout
         }
         guard let codex = Tools.find("codex") else { throw EngineError.toolMissing("codex") }
