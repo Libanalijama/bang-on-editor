@@ -280,8 +280,10 @@ made from scratch for each request, able to copy any creator's style. Rebuilt:
 - 52 engine tests (2 more run on real files when pointed at them).
 
 ### Stage 9 gaps (honest)
-- The full-length 76-minute two-camera 4K shoot hasn't been re-timed with the parallel import yet.
-- Memory on hours of footage hasn't been profiled.
+- Measured on one full camera of the real shoot (Pod Plus 2, 76.6 min, 4096×2160, 5.9 GB): analysed and
+  transcribed in 3 min 46 s, peak memory 1.6 GB. Both cameras together haven't been timed in the app.
+- Proxies for a full 76-minute camera weren't made in this test; from the 16-minute measurement expect ~13 min each.
+- No owner sign-off yet on the acceptance video (Projects/cams/yt.mov).
 
 ### Biggest risks
 1. "High-end" is taste, not a feature: it needs tuning on real footage over weeks, after the build.
@@ -301,3 +303,4 @@ made from scratch for each request, able to copy any creator's style. Rebuilt:
 | Stage 6 (templates, rejected) | ~10 min | 8% (58→66%) | 1% (21→22%) |
 | Stage 6 redo (from scratch) | ~25 min build + 3 real designs (~2.5 min each) | 28% (66→94%) | 4% (22→26%) |
 | Stage 7 (sound and captions) | ~14 min | 9% (6→15%) | 1% (28→29%) |
+| Stages 8+9 (style, zooms, scale, acceptance edit) | ~4 h 27 min (06:12–10:39 UTC; most of it unattended renders) | crossed a window reset (19%→reset, then 0→29%) | 9% (30→39%) |
