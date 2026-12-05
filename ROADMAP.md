@@ -3,7 +3,7 @@
 Bang On Entertainment's own AI video editor: a native Mac app. Feed it footage, tell it what you want in
 plain English, get a clean edit back, then fine-tune it yourself on a real timeline.
 
-Last updated: 4 December 2026.
+Last updated: 5 December 2026.
 
 ## How to build and run
 
@@ -227,10 +227,61 @@ made from scratch for each request, able to copy any creator's style. Rebuilt:
   Fine on the SSD, but long videos need a lighter format (Stage 8).
 - No beat-matching of cuts to the music yet, and no sound-effect library: you bring the files.
 
-### Stage 8 plan (next): copy a creator's style
-1. Analyse a reference video (pacing, cut rhythm, caption and graphic style, music energy) and turn it into a style brief.
-2. Apply that brief across pacing, graphics, captions and music.
-3. Lighter graphics renders for long edits; cuts on the beat.
+## Stage 8 done: style, references and the "highly edited" pass
+- **Match a Reference Video…** (Timeline menu, or `boe chat p.json x --reference video.mp4`): reads up to 6 min of
+  any video and measures its cuts per minute, shot lengths, speaking pace, pauses (from the sound itself) and
+  loudness. Claude then looks at its frames and describes the captions, graphics, colour, framing and music.
+  The edit is matched to it: pauses cut to the same rhythm, punch-ins if it uses them, and every new graphic and
+  caption gets the reference's real frames to copy. Tested on the 18-minute "iPhone 13 Review" in Downloads:
+  read in 49 s, 6 cuts/min, 6.6 s shots, 192 words/min, 0.29 s pauses, −17 LUFS, minimal graphics, no captions.
+- **Zooms**: hard punch-ins (MrBeast), smooth eased zooms, or slow push-ins, about every N seconds, placed on jump
+  cuts and pauses (never mid-word), reset on camera changes, and **aimed at whoever is talking** (face tracker).
+  A yellow bar on V1 shows where the picture is zoomed. Ask: "punch-ins every 3 seconds", "no zooms".
+- **"Make it a highly edited YouTube video"** is one request: pacing, zooms, word-by-word captions, 4–8 graphics
+  on the key lines, sound effects on the hits and music, in one go. Graphics are told what else is on screen so they
+  don't collide, and captions keep the bottom third.
+- **Three designers at once** (was one), and graphics are stored as HEVC with transparency: 19× smaller
+  (27 MB → 1.4 MB for a 2.5 s pop-up), checked to keep their transparency or the ProRes is kept.
+- **Acceptance test** (cams, 1 min 36 s): one plain-English request → 45 zooms (23 aimed at the speaker),
+  captions for the whole edit, 8 original graphics ("ENTITLED" stamp, "100 PERCENT / THERE'S NO SHORTCUT",
+  "LEAVE IT ALL ON THE PITCH" with a football, "WE'VE WON IT ALL" with confetti, a counting "20 ODD YEARS"…),
+  9 sound effects (a whoosh picked by earshot from the whoosh pack in Downloads, z 4.96; pop and hit from
+  earshot's bank), music ducked under speech. Export −13.9 LUFS, −1.0 dBTP; earshot: 89% of 131 cuts have a sound
+  within 100 ms. Graphics took 10.5 min (3 at a time), captions ~10 min.
+- **Bugs found by that test and fixed:**
+  - An export whose range ran a hair past the end of the edit hung forever inside AVFoundation (the captions
+    stuck at "Pulling the footage underneath"). Ranges are clamped now, every export goes through one queue, and a
+    watchdog cancels and retries an export that stops moving.
+  - A hang lost every finished graphic, because the CLI saved them only at the end. Each is saved as it lands, and
+    a design that rendered but wasn't recorded is adopted on resume instead of redesigned (8 recovered in 0 s).
+  - Captions jumped between centred and left-aligned. Designers are now told to keep one position and to check it.
+  - The cut detector counted one cut twice on flashes. Cuts closer than 0.1 s are now merged.
+
+### Stage 8 gaps (honest)
+- Each graphic still takes 2–5 min and uses your Claude plan. HyperCut's template graphics change instantly.
+- No colour grading yet (HyperCut has it), and no built-in effects library: you bring the files.
+- Matching a creator's music is advice only (it says what the reference's music does; it doesn't pick a track).
+- Zoom centres use the face tracker. On a one-camera clip the first zoom pass measures faces (seconds per minute
+  of footage).
+- OTIO doesn't carry the zooms yet, so Resolve gets the cut without them.
+
+## Stage 9 done: real-world scale
+- **Proxies**: footage bigger than HD gets a 540p copy made in the background (two at a time, hardware encoded),
+  checked to be the same length, and used for playback only. Export always uses the originals. Real 4K test
+  (pod-test, 16 min of 4096×2160): proxies in 163 s; scrubbing 99 ms → 23 ms a frame (4.3× faster).
+  File → Play from Proxies switches it off.
+- **Crash safety**: every save is atomic (a crash mid-save keeps the last good file), and a damaged project opens
+  from its newest good version.
+- **Project versions**: saved every couple of minutes and before every Ask edit, import and restore, newest 100
+  kept. File → Project Versions… goes back to any of them (undoable).
+- **Undo survives quitting** (last 50 steps, beside the project).
+- **Clips are analysed in parallel**: sound measured 4 at a time, transcription 2 at a time, each clip joining the
+  edit as it finishes.
+- 52 engine tests (2 more run on real files when pointed at them).
+
+### Stage 9 gaps (honest)
+- The full-length 76-minute two-camera 4K shoot hasn't been re-timed with the parallel import yet.
+- Memory on hours of footage hasn't been profiled.
 
 ### Biggest risks
 1. "High-end" is taste, not a feature: it needs tuning on real footage over weeks, after the build.

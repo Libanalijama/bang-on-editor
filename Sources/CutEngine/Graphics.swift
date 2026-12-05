@@ -308,7 +308,10 @@ public enum GraphicStudio {
             its exact start and end (seconds from the start) is in reference/words.json — build the caption groups from \
             that file's data (2–4 words or one short line per group, never more than two lines), each group on screen \
             from its first word's start to its last word's end; highlight the word being said if the style calls for it. \
-            Keep them in title-safe, clear of faces, and readable on a phone. Spell words as written there.
+            Keep them in title-safe, clear of faces, and readable on a phone. Spell words as written there. \
+            Every group sits in ONE fixed position with ONE alignment (centred horizontally, same baseline) for the whole \
+            video unless the brief asks otherwise: captions that jump left and right look broken. Check several groups \
+            far apart in time with snapshot --at to confirm they line up.
 
             """
         }
