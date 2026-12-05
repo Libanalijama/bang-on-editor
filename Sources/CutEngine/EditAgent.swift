@@ -103,6 +103,11 @@ public enum EditAgent {
         public var vignette: Double?
         public var lut: String?
         public var kind: String?       // sfx from the library
+        public var effect: String?     // broll / effect: a look on one B-roll shot (bw, flicker, sepia, none)
+        public var query: String?      // stock: what the footage should show
+        public var stock: [String]?    // graphic: stock clips to show inside it, one query each
+        public var files: [String]?    // graphic: files to show inside it (filled in from "stock")
+        public var asset: String?      // broll: a clip by its id (set when stock footage is downloaded)
         public init(op: String, from: Int? = nil, to: Int? = nil, id: String? = nil, pacing: String? = nil, index: Int? = nil,
                     note: String? = nil, take: Int? = nil, clip: Int? = nil, order: [Int]? = nil, angle: Int? = nil,
                     seconds: Double? = nil, start: Double? = nil, brief: String? = nil, label: String? = nil,
@@ -259,7 +264,10 @@ public enum EditAgent {
         }
         for (k, o) in p.overlays.enumerated() {
             let w = wordAt(o.anchorAsset, o.anchorSource).map { "from word \($0)" } ?? "(its moment is cut out, not shown)"
-            timeline.append(String(format: "b%d: B-roll clip %d %@, %.1fs long", k + 1, clipNo[o.assetId] ?? 0, w, o.duration))
+            timeline.append(String(format: "b%d: B-roll clip %d %@, %.1fs long%@", k + 1, clipNo[o.assetId] ?? 0, w, o.duration, o.effect.map { ", \($0)" } ?? ""))
+        }
+        for (k, x) in p.transitions.enumerated() {
+            timeline.append("t\(k + 1): \(x.kind) transition at word \(wordAt(x.assetId, x.source).map(String.init) ?? "(cut out)")")
         }
         for st in p.cutStyles {
             guard let w = wordAt(st.assetId, st.at) else { continue }
@@ -298,7 +306,11 @@ public enum EditAgent {
         }
         if let r = p.reference {
             timeline.append("REFERENCE VIDEO being matched: \(r.name): \(r.measured). Look: \(r.summary.prefix(400))"
-                + (r.captions.isEmpty ? "" : " Captions: \(r.captions.prefix(200))") + (r.music.isEmpty ? "" : " Music: \(r.music.prefix(150))"))
+                + (r.captions.isEmpty ? "" : " Captions: \(r.captions.prefix(200))") + (r.music.isEmpty ? "" : " Music: \(r.music.prefix(150))")
+                + (r.graphics.isEmpty ? "" : " Graphics: \(r.graphics.prefix(500))"))
+            if let moves = r.moves, !moves.isEmpty {
+                timeline.append("REFERENCE MOVES, in order (rebuild these on THIS video's own lines when matching it):\n" + moves.enumerated().map { "  R\($0.offset + 1). \($0.element)" }.joined(separator: "\n"))
+            }
         }
         if let f = p.feelOverride { timeline.append(String(format: "Pauses matched to the reference: up to %.2fs kept", f.maxPause)) }
         if !p.punches.isEmpty {
@@ -374,7 +386,14 @@ public enum EditAgent {
         - {"op":"auto_angle","from":A,"to":B}: hand words A..B back to the automatic angle choice.
         - {"op":"broll","clip":N,"from":A,"to":B,"start":S}: lay B-roll clip N over words A..B (track V2; the sound \
         stays the speaker's), starting S seconds into the B-roll clip (default 0). ("put the trampoline shot over this").
-        - {"op":"remove_broll","id":"b2"}: take a B-roll shot off.
+        - {"op":"remove_broll","id":"b2"}: take a B-roll shot off. Add "effect":"bw|flicker|sepia" to a broll step for \
+        a look on that shot only (flicker = old black-and-white film); {"op":"effect","id":"b2","effect":"flicker|bw|sepia|none"} \
+        changes it later.
+        - {"op":"stock","query":"robot arm in a factory","from":A,"to":B,"effect":"…"}: STOCK FOOTAGE as B-roll over words \
+        A..B — downloaded from Pexels by what it should show (a short concrete visual description, 2-6 words, no \
+        names of people or brands). Use it whenever the edit needs pictures the footage doesn't have.
+        - {"op":"transition","index":N,"style":"whip|glitch|flash","seconds":0.3}: a quick whip pan, glitch or white \
+        flash centred on word N (at a cut, or where B-roll or a graphic comes in). {"op":"remove_transition","id":"t2"}
         - {"op":"dissolve","index":N,"seconds":0.5}: dissolve at the cut just before word N (0 = straight cut again).
         - {"op":"audio_lead","index":N,"seconds":S}: at the cut before word N, sound leads the picture by S seconds \
         (J-cut, "hear him before we see him") or trails it if S is negative (L-cut, "stay on her while he starts"); 0 resets.
@@ -388,6 +407,8 @@ public enum EditAgent {
         what it shows (exact words, spelled as the editor spells them), the look and energy (typeface feel, colours, \
         shapes, texture), the motion (how it enters, what moves when, which spoken words it hits), where on screen, \
         and any reference style. Don't invent facts or numbers that weren't said or given.
+        A graphic can show stock footage inside it (a split screen of three clips, a clip in a frame): add \
+        "stock":["query 1","query 2",…] to the graphic step and say in the brief where each clip goes, in that order.
         - {"op":"revise_graphic","id":"g2","brief":"the change, in full sentences","seconds":S}: change an existing \
         graphic ("bigger", "make it yellow", "slower in", "say X instead"); seconds only to change its length.
         - {"op":"move_graphic","id":"g2","index":N}: move a graphic to start at word N. {"op":"remove_graphic","id":"g2"}
@@ -425,12 +446,18 @@ public enum EditAgent {
         HOW TO DECIDE:
         - A request for a "highly edited", "YouTube", "MrBeast", "Nico", "viral" or "make it pop" edit is a full pass, \
         in ONE answer: tighten the pacing, punch_ins (cut style ~every 2-3s for MrBeast energy; smooth ~4s for calmer), \
-        plain subtitles for the whole edit (designed captions only if they asked for a caption style), a subtle grade \
-        (natural or punchy) and match_cameras when there are several angles, and 4-8 graphics on the moments that \
+        plain subtitles for the whole edit (designed captions only if they asked for a caption style), \
+        match_cameras when there are several angles (no colour grade unless the editor asks: the footage arrives graded), and 4-8 graphics on the moments that \
         matter (the hook in the first seconds, every number or claim, reveals, jokes, lists, names), each brief written \
         like a top motion designer would: smooth, premium motion (eased glides and fades, 0.4-0.8 s moves, nothing \
         bouncy, springy or childish), clean bold type, timed to the words. Add music and sound effects (whoosh on graphic entrances, a hit on big reveals) from SOUND FILES or the SOUND EFFECTS LIBRARY. Graphics must not \
         overlap each other or the captions' area at the same time; leave the captions the bottom third.
+        - "Edit it like the reference" / "match the reference" with REFERENCE MOVES listed is a full pass too, in ONE \
+        answer: go through the moves in order and rebuild each one on the line of THIS video that plays the same role \
+        (a list of three, a big claim, a quote, a named person, a place), with this video's own words in any text: \
+        stock (with its effect), graphics (with stock inside them where the move shows footage), transitions and the \
+        sound effects the move uses, plus the reference's captions and punch-ins. Skip a move only when nothing in \
+        this video fits it. Don't add a colour grade unless asked.
         - The project state above (footage, cuts, TIMELINE EXTRAS) is the truth. If the conversation mentions a \
         graphic, B-roll or change that isn't listed there, it was undone or failed: make it again, don't say it's there.
         - "this", "this bit", "here", "that line" mean the selection if there is one, otherwise the sentence at the playhead.
@@ -622,21 +649,46 @@ public enum EditAgent {
                 applied.append(o.op == "angle" ? "Angle \(o.angle!) for \(quote(r)) (words \(r.lowerBound)–\(r.upperBound))"
                                                : "Automatic angles for \(quote(r)) (words \(r.lowerBound)–\(r.upperBound))")
             case "broll":
-                guard let r = range(o), let k = o.clip, k >= 1, k <= p.media.count else {
+                let byID = o.asset.flatMap { id in p.media.first { $0.id == id } }
+                guard let r = range(o), let m = byID ?? o.clip.flatMap({ k in k >= 1 && k <= p.media.count ? p.media[k - 1] : nil }) else {
                     rejected.append("broll: needs a clip and words"); continue
                 }
-                let m = p.media[k - 1]
-                guard !p.storyOrder.contains(where: { $0.id == m.id }) else { rejected.append("broll: clip \(k) is in the story, not B-roll"); continue }
+                if let fx = o.effect, fx != "none", !ClipEffect.names.contains(fx) { rejected.append("broll: no effect “\(fx)”"); continue }
+                guard !p.storyOrder.contains(where: { $0.id == m.id }) else { rejected.append("broll: \(m.fileName) is in the story, not B-roll"); continue }
                 let first = sw.entries[r.lowerBound], last = sw.entries[r.upperBound]
                 guard let t0 = p.timelineTime(asset: first.assetId, source: first.word.start),
                       let t1 = p.wordEnd(asset: last.assetId, start: last.word.start, end: last.word.end) else {
                     rejected.append("broll over \(r.lowerBound)–\(r.upperBound): those words are cut"); continue
                 }
                 p.broll.insert(m.id)
-                ProjectEditor.addOverlay(&p, asset: m.id, srcIn: o.start ?? 0, length: max(0.5, t1 - t0 + 0.2),
-                                         anchorAsset: first.assetId, anchorSource: first.word.start)
+                if let oid = ProjectEditor.addOverlay(&p, asset: m.id, srcIn: o.start ?? 0, length: max(0.5, t1 - t0 + 0.2),
+                                                      anchorAsset: first.assetId, anchorSource: first.word.start),
+                   let fx = o.effect, fx != "none", let j = p.overlays.firstIndex(where: { $0.id == oid }) { p.overlays[j].effect = fx }
                 mark(first.assetId, first.word.start)
-                applied.append(String(format: "B-roll %@ over %@ (words %d–%d, %.1fs)", m.fileName, quote(r), r.lowerBound, r.upperBound, t1 - t0 + 0.2))
+                applied.append(String(format: "B-roll %@ over %@ (words %d–%d, %.1fs)%@", m.fileName, quote(r), r.lowerBound, r.upperBound, t1 - t0 + 0.2,
+                                      o.effect.map { $0 == "none" ? "" : ", \($0)" } ?? ""))
+            case "effect":
+                guard let id = o.id, let k = Int(id.dropFirst()), k >= 1, k <= p.overlays.count else { rejected.append("effect \(o.id ?? "?"): no such B-roll shot"); continue }
+                let fx = o.effect ?? o.style ?? "none"
+                guard fx == "none" || ClipEffect.names.contains(fx) else { rejected.append("effect: no effect “\(fx)”"); continue }
+                p.overlays[k - 1].effect = fx == "none" ? nil : fx
+                mark(p.overlays[k - 1].anchorAsset, p.overlays[k - 1].anchorSource)
+                applied.append(fx == "none" ? "B-roll b\(k) as shot again" : "B-roll b\(k): \(fx)")
+            case "transition":
+                guard let i = o.index, i >= 0, i < n else { rejected.append("transition: needs a word"); continue }
+                let kind = o.style ?? o.kind ?? "whip"
+                guard Transition.kinds.contains(kind) else { rejected.append("transition: no kind “\(kind)” (whip, glitch, flash)"); continue }
+                let e = sw.entries[i]
+                guard p.timelineTime(asset: e.assetId, source: e.word.start) != nil else { rejected.append("transition at word \(i): that moment is cut"); continue }
+                p.transitions.append(Transition(kind: kind, assetId: e.assetId, source: e.word.start, duration: max(0.1, min(1.2, o.seconds ?? 0.3))))
+                mark(e.assetId, e.word.start)
+                applied.append("\(kind.capitalized) transition at “\(e.word.text)” (word \(i))")
+            case "remove_transition":
+                guard let id = o.id, let k = Int(id.dropFirst()), k >= 1, k <= p.transitions.count else { rejected.append("remove_transition \(o.id ?? "?"): no such transition"); continue }
+                p.transitions.remove(at: k - 1)
+                applied.append("Removed transition t\(k)")
+            case "stock":
+                rejected.append("stock “\(o.query ?? "")”: the footage wasn't downloaded (\(Stock.apiKey == nil ? "no Pexels API key — add one in Settings" : "download failed"))")
             case "remove_broll":
                 guard let id = o.id, let k = Int(id.dropFirst()), k >= 1, k <= p.overlays.count else { rejected.append("remove_broll \(o.id ?? "?"): no such shot"); continue }
                 let ov = p.overlays[k - 1]
@@ -679,7 +731,8 @@ public enum EditAgent {
                 }
                 len = max(0.5, min(60, len, p.duration - t0))
                 let label = o.label.flatMap { $0.isEmpty ? nil : $0 } ?? String(brief.prefix(40))
-                let g = Graphic(label: label, brief: brief, anchorAsset: first.assetId, anchorSource: first.word.start, duration: len)
+                var g = Graphic(label: label, brief: brief, anchorAsset: first.assetId, anchorSource: first.word.start, duration: len)
+                if let f = o.files, !f.isEmpty { g.files = f }
                 p.graphics.append(g)
                 jobs.append(g.id)
                 mark(first.assetId, first.word.start)

@@ -142,10 +142,26 @@ public struct Overlay: Codable, Equatable, Identifiable {
     public var anchorSource: Double
     /// Sound of the B-roll itself (0 = muted, the usual).
     public var volume: Float = 0
+    /// A look on this shot only: "bw", "flicker" (old black-and-white film), "sepia" (nil = as shot).
+    public var effect: String?
     public var duration: Double { srcOut - srcIn }
     public init(id: String = UUID().uuidString, assetId: String, srcIn: Double, srcOut: Double, anchorAsset: String, anchorSource: Double) {
         self.id = id; self.assetId = assetId; self.srcIn = srcIn; self.srcOut = srcOut
         self.anchorAsset = anchorAsset; self.anchorSource = anchorSource
+    }
+}
+
+/// A quick move at a moment of the edit — a whip pan, a glitch or a flash — pinned to the footage
+/// (`assetId` at `source`) so it moves with the edit. It plays `duration` seconds centred on that moment.
+public struct Transition: Codable, Equatable, Identifiable {
+    public static let kinds = ["whip", "glitch", "flash"]
+    public var id: String
+    public var kind: String
+    public var assetId: String
+    public var source: Double
+    public var duration: Double
+    public init(id: String = UUID().uuidString, kind: String, assetId: String, source: Double, duration: Double = 0.3) {
+        self.id = id; self.kind = kind; self.assetId = assetId; self.source = source; self.duration = duration
     }
 }
 
@@ -281,6 +297,7 @@ public struct Project: Codable {
     public var broll: Set<String> = []
     public var cutStyles: [CutStyle] = []
     public var markers: [Marker] = []
+    public var transitions: [Transition] = []
     /// Graphics over the edit (titles, lower thirds, …) and the house look they start from.
     public var graphics: [Graphic] = []
     public var brand = Brand()
@@ -306,7 +323,7 @@ public struct Project: Codable {
 
     enum CodingKeys: String, CodingKey {
         case version, name, media, clips, removed, pacing, notes, createdAt, updatedAt
-        case manualRemovals, restored, splits, findings, aiProvider, aiError, order, takeGroups, excluded, multicam, overlays, broll, cutStyles, markers, graphics, brand, soundFiles, sounds, mix, reference, feelOverride, punches, proxies, subtitles, grade, wordFixes
+        case manualRemovals, restored, splits, findings, aiProvider, aiError, order, takeGroups, excluded, multicam, overlays, broll, cutStyles, markers, transitions, graphics, brand, soundFiles, sounds, mix, reference, feelOverride, punches, proxies, subtitles, grade, wordFixes
         // Stage 1–2 files (one clip): read and converted, never written.
         case restoredSpans, splitPoints
     }
@@ -336,6 +353,7 @@ public struct Project: Codable {
         broll = try c.decodeIfPresent(Set<String>.self, forKey: .broll) ?? []
         cutStyles = try c.decodeIfPresent([CutStyle].self, forKey: .cutStyles) ?? []
         markers = try c.decodeIfPresent([Marker].self, forKey: .markers) ?? []
+        transitions = try c.decodeIfPresent([Transition].self, forKey: .transitions) ?? []
         // Graphics from the first (template) design are dropped rather than failing the whole project.
         graphics = (try? c.decodeIfPresent([Graphic].self, forKey: .graphics)) ?? []
         brand = (try? c.decodeIfPresent(Brand.self, forKey: .brand)) ?? Brand()
@@ -367,7 +385,7 @@ public struct Project: Codable {
         try c.encode(order, forKey: .order); try c.encode(takeGroups, forKey: .takeGroups); try c.encode(excluded, forKey: .excluded)
         try c.encode(multicam, forKey: .multicam)
         try c.encode(overlays, forKey: .overlays); try c.encode(broll, forKey: .broll)
-        try c.encode(cutStyles, forKey: .cutStyles); try c.encode(markers, forKey: .markers)
+        try c.encode(cutStyles, forKey: .cutStyles); try c.encode(markers, forKey: .markers); try c.encode(transitions, forKey: .transitions)
         try c.encode(graphics, forKey: .graphics); try c.encode(brand, forKey: .brand)
         try c.encode(soundFiles, forKey: .soundFiles); try c.encode(sounds, forKey: .sounds); try c.encode(mix, forKey: .mix)
         try c.encodeIfPresent(reference, forKey: .reference); try c.encodeIfPresent(feelOverride, forKey: .feelOverride)
@@ -397,6 +415,11 @@ public struct Project: Codable {
     public var placedOverlays: [(overlay: Overlay, start: Double)] {
         overlays.compactMap { o in timelineTime(asset: o.anchorAsset, source: o.anchorSource).map { (o, $0) } }
             .filter { $0.start < duration }
+    }
+
+    /// Where each transition plays on the timeline now (its centre), left off when its moment is cut out.
+    public var placedTransitions: [(transition: Transition, at: Double)] {
+        transitions.compactMap { x in timelineTime(asset: x.assetId, source: x.source).map { (x, $0) } }
     }
 
     /// The style of the cut where clip `i` starts (straight cut if none was set). Matched within 0.3 s of

@@ -86,9 +86,90 @@ final class EditorStore: ObservableObject {
             }
         }
         installKeys()
-        if let last = UserDefaults.standard.string(forKey: "lastProject"), FileManager.default.fileExists(atPath: last) {
-            openProject(at: last)
+        // Opens on the start screen: the last project is the first of the recent ones, one click away.
+        refreshRecents()
+    }
+
+    // MARK: - Projects: recent, open, close
+
+    struct RecentProject: Identifiable, Equatable {
+        var id: String { path }
+        let path: String, name: String, folder: String, modified: Date
+    }
+    @Published var recents: [RecentProject] = []
+
+    /// The project file of a folder or file the editor picked or dropped (a project folder, or its .json).
+    static func projectFile(in url: URL) -> String? {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { return nil }
+        if !isDir.boolValue { return url.pathExtension.lowercased() == "json" ? url.path : nil }
+        let f = url.appendingPathComponent("project.json").path
+        return FileManager.default.fileExists(atPath: f) ? f : nil
+    }
+
+    /// Projects in the projects folder and any opened from elsewhere, newest first.
+    func refreshRecents() {
+        let root = Self.projectsRoot
+        let remembered = UserDefaults.standard.stringArray(forKey: "recentProjects") ?? []
+        let hidden = Set(UserDefaults.standard.stringArray(forKey: "hiddenProjects") ?? [])
+        Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            var paths = remembered
+            for d in (try? fm.contentsOfDirectory(atPath: root)) ?? [] where !d.hasPrefix(".") { paths.append(root + "/" + d + "/project.json") }
+            var seen = Set<String>(), out: [RecentProject] = []
+            for p in paths where !seen.contains(p) && !hidden.contains(p) {
+                seen.insert(p)
+                guard let mod = (try? fm.attributesOfItem(atPath: p))?[.modificationDate] as? Date else { continue }
+                let folder = (p as NSString).deletingLastPathComponent
+                // The project's own name, else the folder's without the date stamp it was made with.
+                var name = (folder as NSString).lastPathComponent
+                if let r = name.range(of: #" \d{4}-\d{2}-\d{2}T\d{2}-\d{2}$"#, options: .regularExpression) { name.removeSubrange(r) }
+                if let h = FileHandle(forReadingAtPath: p) {
+                    let head = String(decoding: h.readData(ofLength: 4096), as: UTF8.self); try? h.close()
+                    if let r = head.range(of: #""name"\s*:\s*"([^"]*)""#, options: .regularExpression) {
+                        let m = String(head[r]); if let q = m.dropLast().lastIndex(of: "\"") { let n = String(m[m.index(after: q)...].dropLast()); if !n.isEmpty { name = n } }
+                    }
+                }
+                out.append(RecentProject(path: p, name: name, folder: (folder as NSString).abbreviatingWithTildeInPath, modified: mod))
+            }
+            out.sort { $0.modified > $1.modified }
+            let list = Array(out.prefix(40))
+            await MainActor.run { self.recents = list }
         }
+    }
+
+    func rememberRecent(_ path: String) {
+        var list = UserDefaults.standard.stringArray(forKey: "recentProjects") ?? []
+        list.removeAll { $0 == path }; list.insert(path, at: 0)
+        UserDefaults.standard.set(Array(list.prefix(30)), forKey: "recentProjects")
+        var hidden = UserDefaults.standard.stringArray(forKey: "hiddenProjects") ?? []
+        hidden.removeAll { $0 == path }
+        UserDefaults.standard.set(hidden, forKey: "hiddenProjects")
+    }
+
+    /// Takes a project off the list (the files stay where they are).
+    func forgetRecent(_ path: String) {
+        var hidden = UserDefaults.standard.stringArray(forKey: "hiddenProjects") ?? []
+        hidden.append(path)
+        UserDefaults.standard.set(hidden, forKey: "hiddenProjects")
+        var list = UserDefaults.standard.stringArray(forKey: "recentProjects") ?? []
+        list.removeAll { $0 == path }
+        UserDefaults.standard.set(list, forKey: "recentProjects")
+        recents.removeAll { $0.path == path }
+    }
+
+    /// Back to the start screen. Every change is already saved.
+    func closeProject() {
+        guard project != nil, !busy else { return }
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        built = nil
+        project = nil; projectDir = nil; projectFile = nil
+        analyses = [:]; undoStack = []; redoStack = []
+        selectedClipID = nil; selectedWords = nil; selectedOverlayID = nil
+        chat = []
+        status = ""
+        refreshRecents()
     }
 
     // MARK: - Import and analysis
@@ -252,7 +333,9 @@ final class EditorStore: ObservableObject {
     var aiSummary: String {
         guard let p = project else { return "" }
         if let prov = p.aiProvider { return "Flubs read by \(prov == "claude" ? "Claude" : "Codex")." }
-        return "AI unavailable (\(p.aiError ?? "no provider")) — only repeated lines were checked."
+        // No error recorded: the flub read just never ran on this project (made from the command line), not a broken AI.
+        guard let e = p.aiError else { return "" }
+        return "AI flub check failed (\(e)) — only repeated lines were checked."
     }
 
     // MARK: - Save / open
@@ -267,6 +350,7 @@ final class EditorStore: ObservableObject {
             // Atomic: a crash mid-save keeps the last good file. A version every couple of minutes, undo kept on disk.
             try ProjectFiles.save(p, to: path)
             UserDefaults.standard.set(path, forKey: "lastProject")
+            if recents.first?.path != path { rememberRecent(path) }
             if ProjectFiles.snapshot(p, path: path) != nil { ProjectFiles.saveUndo(undoStack, path: path) }
         } catch { errorMessage = "Could not save: \(error.localizedDescription)" }
     }
@@ -288,6 +372,7 @@ final class EditorStore: ObservableObject {
         for m in p.media { if let x = analyzer.loadAnalysis(m) { a[m.id] = x } }
         projectDir = dir
         projectFile = path
+        rememberRecent(path)
         analyses = a
         project = p
         undoStack = ProjectFiles.loadUndo(path: path); redoStack = []
@@ -1157,8 +1242,16 @@ final class EditorStore: ObservableObject {
         chatBusy = true
         status = "Thinking about “\(request)”…"
         let started = Date()
+        let dir = projectDir
         Task.detached(priority: .userInitiated) {
-            let result = Result { try EditAgent.ask(request, context: ctx) }
+            var result = Result { try EditAgent.ask(request, context: ctx) }
+            // Stock footage the answer asks for is downloaded before anything is applied.
+            var stockMedia: [MediaAsset] = [], stockNotes: [String] = []
+            if case .success(var ans) = result, let dir, ans.operations.contains(where: { $0.op == "stock" || ($0.op == "graphic" && !($0.stock ?? []).isEmpty) }) {
+                let prep = await Stock.prepare(ans.operations, projectDir: dir) { s in Task { @MainActor in self.status = s } }
+                ans.operations = prep.ops; stockMedia = prep.media; stockNotes = prep.notes
+                result = .success(ans)
+            }
             await MainActor.run {
                 self.chatBusy = false
                 switch result {
@@ -1168,7 +1261,7 @@ final class EditorStore: ObservableObject {
                     self.chat.append(t)
                     self.status = "AI unavailable"
                 case .success(let ans):
-                    self.handle(ans)
+                    self.handle(ans, stock: stockMedia, notes: stockNotes)
                     self.status = String(format: "Answered in %.0fs", Date().timeIntervalSince(started))
                 }
                 self.saveChat()
@@ -1176,13 +1269,15 @@ final class EditorStore: ObservableObject {
         }
     }
 
-    private func handle(_ ans: EditAgent.Answer) {
+    private func handle(_ ans: EditAgent.Answer, stock: [MediaAsset] = [], notes: [String] = []) {
         var turn = EditAgent.Turn(role: "editor", text: ans.reply)
         turn.mode = ans.mode
         switch ans.mode {
         case "apply":
             // The editor may have changed the cut while the AI was thinking: apply to what's there now.
-            guard let cur = project else { break }
+            guard var cur = project else { break }
+            Stock.attach(stock, to: &cur)
+            if !notes.isEmpty { turn.text += " (Stock: \(notes.joined(separator: "; ")))" }
             let out = EditAgent.apply(ans.operations, to: cur, analyses: analyses)
             if out.undo {
                 if canUndo { undo(); turn.applied = ["Undid the last change"] } else { turn.text += " (There's nothing to undo.)" }
@@ -1325,13 +1420,14 @@ final class EditorStore: ObservableObject {
 
     /// A project file opens; anything else is imported as a clip.
     func open(_ url: URL) {
-        if url.pathExtension.lowercased() == "json" { openProject(at: url.path) } else { importClip(url) }
+        if let f = Self.projectFile(in: url) { openProject(at: f) } else { importClip(url) }
     }
 
-    /// Several clips opened together make one new project (a project file opens as itself).
+    /// Several clips opened together make one new project (a project file or folder opens as itself).
     func open(_ urls: [URL]) {
-        let clips = urls.filter { $0.pathExtension.lowercased() != "json" && !$0.lastPathComponent.hasPrefix("._") }
-        for u in urls where u.pathExtension.lowercased() == "json" { open(u) }
+        let projects = urls.compactMap { Self.projectFile(in: $0) }
+        let clips = urls.filter { Self.projectFile(in: $0) == nil && !$0.hasDirectoryPath && !$0.lastPathComponent.hasPrefix("._") }
+        if let f = projects.first { openProject(at: f); if clips.isEmpty { return } }
         if clips.count == 1 { importClip(clips[0]) } else if clips.count > 1 { importClips(clips) }
     }
 
@@ -1353,12 +1449,18 @@ final class EditorStore: ObservableObject {
         addClips(panel.urls)
     }
 
+    /// A project is opened by picking its folder (or its project file).
     func chooseOpen() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.json]
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.allowedContentTypes = [.json, .folder]
+        panel.prompt = "Open"
+        panel.message = "Choose a project folder"
         panel.directoryURL = URL(fileURLWithPath: Self.projectsRoot)
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        openProject(at: url.path)
+        guard let f = Self.projectFile(in: url) else { errorMessage = "\(url.lastPathComponent) isn't a Bang On Editor project (no project.json in it)."; return }
+        openProject(at: f)
     }
 
     // MARK: - Keyboard

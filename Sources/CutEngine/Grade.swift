@@ -138,6 +138,88 @@ public final class GradedInstruction: AVMutableVideoCompositionInstruction, @unc
     public var graded: [CMPersistentTrackID: String] = [:]
     /// Subtitles burned in on top (export only; the preview draws its own).
     public var burn: SubtitleBurn?
+    /// Track → a look on that shot only (B-roll effects).
+    public var effects: [CMPersistentTrackID: String] = [:]
+    /// Transitions on the finished frame: centre time on the timeline, kind, length.
+    public var transitions: [(at: Double, kind: String, duration: Double)] = []
+}
+
+/// Looks on one shot and quick transitions, drawn by the compositor. All are deterministic in time, so the
+/// preview, a still and the export show the same frame.
+public enum ClipEffect {
+    public static let names = ["bw", "flicker", "sepia"]
+
+    /// A repeatable 0…1 number for frame step n (so a flicker is the same on every render).
+    static func noise(_ n: Int, _ salt: Int = 0) -> Double {
+        var x = UInt64(bitPattern: Int64(n &* 73856093 ^ salt &* 19349663)) &+ 0x9E3779B97F4A7C15
+        x = (x ^ (x >> 30)) &* 0xBF58476D1CE4E5B9; x = (x ^ (x >> 27)) &* 0x94D049BB133111EB; x ^= x >> 31
+        return Double(x % 10_000) / 10_000
+    }
+
+    public static func apply(_ img: CIImage, _ name: String, t: Double) -> CIImage {
+        switch name {
+        case "bw":
+            return img.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 0, kCIInputContrastKey: 1.15])
+        case "sepia":
+            return img.applyingFilter("CISepiaTone", parameters: [kCIInputIntensityKey: 0.85])
+        case "flicker":
+            // Old film: black and white, contrasty, brightness jumping about 12 times a second, now and then a dark frame.
+            let n = Int(t * 12)
+            let r = noise(n)
+            let ev = r < 0.12 ? -0.9 : (r - 0.5) * 0.55
+            var out = img.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 0, kCIInputContrastKey: 1.3])
+                .applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: ev])
+            let e = img.extent
+            out = out.applyingFilter("CIVignette", parameters: [kCIInputIntensityKey: 0.9, kCIInputRadiusKey: max(e.width, e.height) / 900])
+            // A little grain.
+            let grain = CIFilter(name: "CIRandomGenerator")!.outputImage!.transformed(by: CGAffineTransform(translationX: CGFloat(n * 37 % 500), y: CGFloat(n * 91 % 500)))
+                .applyingFilter("CIColorMatrix", parameters: ["inputRVector": CIVector(x: 0.08, y: 0, z: 0, w: 0), "inputGVector": CIVector(x: 0.08, y: 0, z: 0, w: 0),
+                                                              "inputBVector": CIVector(x: 0.08, y: 0, z: 0, w: 0), "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
+                                                              "inputBiasVector": CIVector(x: -0.04, y: -0.04, z: -0.04, w: 0)])
+                .cropped(to: e)
+            return grain.applyingFilter("CIAdditionCompositing", parameters: [kCIInputBackgroundImageKey: out]).cropped(to: e)
+        default:
+            return img
+        }
+    }
+
+    /// The finished frame at time t, with any transition whose window covers t drawn on it.
+    public static func transition(_ frame: CIImage, at t: Double, _ list: [(at: Double, kind: String, duration: Double)]) -> CIImage {
+        var out = frame
+        let e = frame.extent
+        for x in list {
+            let half = max(0.04, x.duration / 2), dt = t - x.at
+            guard abs(dt) < half else { continue }
+            let k = 1 - abs(dt) / half          // 0 at the edges, 1 at the moment itself
+            switch x.kind {
+            case "flash":
+                let white = CIImage(color: CIColor(red: 1, green: 1, blue: 1, alpha: CGFloat(pow(k, 1.5)))).cropped(to: e)
+                out = white.composited(over: out)
+            case "whip":
+                // A fast pan: streaked sideways, the old shot leaving left, the new one arriving from the right.
+                let blur = k * e.width * 0.06
+                let shift = (dt < 0 ? -k : k) * e.width * 0.08   // leaving: moves left; arriving: settles in from the right
+                out = out.clampedToExtent()
+                    .applyingFilter("CIMotionBlur", parameters: [kCIInputRadiusKey: blur, kCIInputAngleKey: 0])
+                    .transformed(by: CGAffineTransform(translationX: shift, y: 0))
+                    .cropped(to: e)
+            case "glitch":
+                // Colour channels split and the picture jumps, a new pattern every 1/24 s.
+                let n = Int(t * 24)
+                let dx = (ClipEffect.noise(n, 1) - 0.5) * 2 * e.width * 0.03 * k
+                let jump = (ClipEffect.noise(n, 2) - 0.5) * e.height * 0.04 * k
+                let src = out.clampedToExtent().transformed(by: CGAffineTransform(translationX: 0, y: jump))
+                let red = src.transformed(by: CGAffineTransform(translationX: dx, y: 0))
+                    .applyingFilter("CIColorMatrix", parameters: ["inputGVector": CIVector(x: 0, y: 0, z: 0, w: 0), "inputBVector": CIVector(x: 0, y: 0, z: 0, w: 0)])
+                let rest = src.transformed(by: CGAffineTransform(translationX: -dx, y: 0))
+                    .applyingFilter("CIColorMatrix", parameters: ["inputRVector": CIVector(x: 0, y: 0, z: 0, w: 0)])
+                out = red.applyingFilter("CIAdditionCompositing", parameters: [kCIInputBackgroundImageKey: rest]).cropped(to: e)
+                if ClipEffect.noise(n, 3) < 0.3 * k { out = out.applyingFilter("CIColorInvert") }
+            default: break
+            }
+        }
+        return out
+    }
 }
 
 /// Subtitles drawn into the frame by the compositor: each cue rendered once as an image and laid on top.
@@ -210,12 +292,14 @@ public final class GradingCompositor: NSObject, AVVideoCompositing {
         if let ins = request.videoCompositionInstruction as? AVVideoCompositionInstruction {
             let graded = (ins as? GradedInstruction)?.graded ?? [:]
             let grade = (ins as? GradedInstruction)?.grade ?? ColorGrade()
+            let effects = (ins as? GradedInstruction)?.effects ?? [:]
             // layerInstructions are top first; draw bottom up.
             for li in ins.layerInstructions.reversed() {
                 guard let px = request.sourceFrame(byTrackID: li.trackID) else { continue }
                 var img = CIImage(cvPixelBuffer: px)
                 let h = img.extent.height
                 if let asset = graded[li.trackID] { img = grade.apply(img, asset: asset) }
+                if let fx = effects[li.trackID] { img = ClipEffect.apply(img, fx, t: t.seconds) }
                 // AVFoundation transforms work top-down; Core Image bottom-up.
                 let tf = Self.transform(li, at: t)
                 let flipIn = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: h)
@@ -227,6 +311,7 @@ public final class GradingCompositor: NSObject, AVVideoCompositing {
                 }
                 frame = img.composited(over: frame)
             }
+            if let list = (ins as? GradedInstruction)?.transitions, !list.isEmpty { frame = ClipEffect.transition(frame, at: t.seconds, list) }
             if let burn = (ins as? GradedInstruction)?.burn, let sub = burn.image(at: t.seconds) { frame = sub.composited(over: frame) }
         }
         Self.context.render(frame.cropped(to: CGRect(origin: .zero, size: size)), to: out, bounds: CGRect(origin: .zero, size: size),

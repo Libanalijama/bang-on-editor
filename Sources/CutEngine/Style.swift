@@ -29,6 +29,9 @@ public struct ReferenceStyle: Codable, Equatable {
     public var frames: [String] = []
     /// How its on-screen text moves in (measured at 30 fps), with frame strips for the designer.
     public var entrances: [Motion.Entrance]?
+    /// Its moves, in order, each with the kind of line that sets it off and how to rebuild it
+    /// ("on a list of three roles: a slanted three-way split, stock of each, a label on each, pop per label").
+    public var moves: [String]?
     public var name: String { (path as NSString).lastPathComponent }
 
     public init(path: String, analysedSeconds: Double, cutsPerMinute: Double, medianShot: Double, shortShot: Double, longShot: Double) {
@@ -121,12 +124,14 @@ public enum StyleAnalyzer {
         let wav = workDir + "/audio.wav"
         let x = try run(ffmpeg, ["-y", "-v", "error", "-t", String(L), "-i", path, "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", wav], timeout: 900)
         var transcript = ""
+        var refWords: [Word] = []
         if x.status == 0, let samples = try? AudioAnalysis.readWav(wav), !samples.isEmpty {
             let a = AudioAnalysis.analyze(samples: samples)
             if let p = pauses(speech: a.speech, length: L) { ref.medianPause = p.median; ref.longPause = p.long }
             if let words = try? Transcriber.transcribe(wav: wav, workDir: workDir), words.count > 10 {
                 ref.wordsPerMinute = Double(words.count) / L * 60
                 transcript = words.prefix(220).map(\.text).joined(separator: " ")
+                refWords = words
             }
         }
         // 3. Loudness.
@@ -156,6 +161,33 @@ public enum StyleAnalyzer {
             _ = try run(ffmpeg, ["-y", "-v", "error", "-i", pairDir + "/p%02d.jpg", "-vf", "tile=4x4", "-frames:v", "1", "-q:v", "3", sheet2], timeout: 300)
         }
 
+        // 4b. One frame per shot (up to 48), with what is said there: the reference's moves, one by one.
+        let mids: [Double] = {
+            var edges = [0.0] + cuts.filter { $0 > 0 && $0 < L } + [L]
+            edges = Array(Set(edges)).sorted()
+            let all = zip(edges, edges.dropFirst()).filter { $1 - $0 > 0.15 }.map { ($0 + $1) / 2 }
+            guard all.count > 48 else { return all }
+            return (0..<48).map { all[$0 * all.count / 48] }
+        }()
+        let shotDir = workDir + "/shots"
+        try? fm.removeItem(atPath: shotDir)
+        try fm.createDirectory(atPath: shotDir, withIntermediateDirectories: true)
+        for (i, t) in mids.enumerated() {
+            _ = try? run(ffmpeg, ["-y", "-v", "error", "-ss", String(format: "%.3f", t), "-i", path, "-frames:v", "1", "-vf", "scale=480:-2",
+                                  "-q:v", "3", shotDir + String(format: "/s%02d.jpg", i + 1)], timeout: 120)
+        }
+        var shotSheets: [String] = []
+        for k in 0..<Int((Double(mids.count) / 16).rounded(.up)) {
+            let out = workDir + "/sheet-shots-\(k + 1).jpg"
+            _ = try? run(ffmpeg, ["-y", "-v", "error", "-start_number", "\(k * 16 + 1)", "-i", shotDir + "/s%02d.jpg", "-frames:v", "1",
+                                  "-vf", "tile=4x4:padding=4", "-q:v", "3", out], timeout: 300)
+            if fm.fileExists(atPath: out) { shotSheets.append(out) }
+        }
+        let shotLines = mids.enumerated().map { i, t -> String in
+            let said = refWords.filter { $0.end > t - 1.6 && $0.start < t + 1.6 }.map(\.text).joined(separator: " ")
+            return String(format: "shot %d (sheet %d, #%d) at %.1fs: “%@”", i + 1, i / 16 + 1, i % 16 + 1, t, said)
+        }.joined(separator: "\n")
+
         // 5. The AI describes what it sees.
         progress("Describing the look")
         let prompt = """
@@ -163,6 +195,9 @@ public enum StyleAnalyzer {
         Read these images with the Read tool:
         - sheet-overview.jpg: 16 frames spread evenly over the first \(Int(L)) s, left to right, top to bottom.
         \(n > 0 ? "- sheet-cuts.jpg: \(n / 2) cuts, each as a pair (frame just before | frame just after), left to right, top to bottom." : "")
+        \(shotSheets.enumerated().map { "- \(($0.element as NSString).lastPathComponent): shots \($0.offset * 16 + 1)–\(min(mids.count, $0.offset * 16 + 16)), one frame from the middle of each shot, left to right, top to bottom." }.joined(separator: "\n"))
+        What is said during each shot:
+        \(shotLines)
         Measured: \(ref.measured).
         What's said (start): \(transcript.isEmpty ? "(no speech found)" : transcript)
 
@@ -173,6 +208,7 @@ public enum StyleAnalyzer {
          "color":"grade and framing (warm/cool, contrast, saturation, how tight the shots are)",
          "music":"what the music seems to be doing (energy, genre, under speech or not) from what you can infer",
          "sound":"sound design you can infer (whooshes on cuts, pops on graphics) or \\"unknown\\"",
+         "moves": ["every distinct editing move, in order, as one line each, so an editor can rebuild it on a DIFFERENT script: the kind of line that sets it off (e.g. 'when he lists three roles', 'on a big claim', 'when a person is named', 'when a place or the world is mentioned'), then exactly what is on screen and how to make it — stock footage of what (and any look on it: black and white, flicker, sepia), a designed graphic (split screen, card, quote bar, map, title, labels: layout, colours, type, how it moves in), a transition (whip, glitch, flash), sound (whoosh, pop, impact, glitch). Skip the channel's own logo or watermark."],
          "punchIns": true or false (are many cuts the SAME shot just zoomed in or out?),
          "punchZoom": typical zoom factor of those punch-ins, e.g. 1.15,
          "bestFrames": [up to 6 numbers 1-16 of overview frames that best show the captions and graphics]}
@@ -180,7 +216,7 @@ public enum StyleAnalyzer {
         var ai: [String: Any] = [:]
         if let claude = Tools.find("claude") {
             let r = try run(claude, ["-p", "--output-format", "text", "--allowedTools", "Read", "--permission-mode", "acceptEdits"],
-                            stdin: prompt, timeout: 400, cwd: workDir)
+                            stdin: prompt, timeout: 900, cwd: workDir)
             if r.status == 0, let s = r.stdout.firstIndex(of: "{"), let e = r.stdout.lastIndex(of: "}"),
                let j = try? JSONSerialization.jsonObject(with: Data(r.stdout[s...e].utf8)) as? [String: Any] { ai = j }
         }
@@ -191,6 +227,7 @@ public enum StyleAnalyzer {
         ref.music = ai["music"] as? String ?? ""
         ref.sound = ai["sound"] as? String ?? ""
         ref.punchIns = ai["punchIns"] as? Bool ?? false
+        ref.moves = (ai["moves"] as? [String])?.filter { !$0.isEmpty }
         if let z = ai["punchZoom"] as? Double { ref.punchZoom = min(1.5, max(1.05, z)) }
         if ref.summary.isEmpty { throw EngineError.other("The AI couldn't describe the reference (is Claude Code signed in?)") }
 

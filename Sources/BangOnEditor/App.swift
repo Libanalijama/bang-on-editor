@@ -39,6 +39,10 @@ struct BangOnEditorApp: App {
                 Button("New Project from Clips…") { store.chooseImport() }.keyboardShortcut("i")
                 Button("Add Clips…") { store.chooseAdd() }.keyboardShortcut("i", modifiers: [.command, .shift]).disabled(store.project == nil)
                 Button("Open Project…") { store.chooseOpen() }.keyboardShortcut("o")
+                Menu("Open Recent") {
+                    ForEach(store.recents.prefix(12)) { r in Button(r.name) { store.openProject(at: r.path) } }
+                }
+                Button("Close Project") { store.closeProject() }.keyboardShortcut("w", modifiers: [.command, .shift]).disabled(store.project == nil)
                 Divider()
                 Button("Project Versions…") { store.showVersions = true }.disabled(store.project == nil)
                 Toggle("Play from Proxies", isOn: $store.useProxies)
@@ -89,6 +93,92 @@ struct BangOnEditorApp: App {
                                                                             set: { store.setLoudness($0 ? -14 : nil) }))
             }
         }
+        Settings { SettingsView() }
+    }
+}
+
+/// What the app opens on: start a project, open one, or pick up a recent one in one click.
+struct StartView: View {
+    @ObservedObject var store: EditorStore
+
+    var body: some View {
+        HStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 18) {
+                Text("Bang On Editor").font(.system(size: 28, weight: .bold))
+                Text("Drop clips anywhere in this window to start a project, or drop a project folder to open it.")
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Button { store.chooseImport() } label: {
+                    Label("New Project from Clips…", systemImage: "plus.rectangle.on.rectangle").frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .controlSize(.large).buttonStyle(.borderedProminent).keyboardShortcut("i")
+                Button { store.chooseOpen() } label: {
+                    Label("Open Project…", systemImage: "folder").frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .controlSize(.large)
+                Spacer()
+                Button("Show Projects Folder in Finder") { NSWorkspace.shared.open(URL(fileURLWithPath: EditorStore.projectsRoot)) }
+                    .buttonStyle(.link)
+            }
+            .padding(32)
+            .frame(width: 340)
+            .frame(maxHeight: .infinity)
+            .background(.quaternary.opacity(0.4))
+
+            VStack(alignment: .leading, spacing: 0) {
+                Text("Recent Projects").font(.headline).padding(.horizontal, 24).padding(.top, 28).padding(.bottom, 10)
+                if store.recents.isEmpty {
+                    Text("No projects yet. Start one with your clips.").foregroundStyle(.secondary).padding(24)
+                    Spacer()
+                } else {
+                    List(store.recents) { r in
+                        Button { store.openProject(at: r.path) } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "film").font(.title2).foregroundStyle(.secondary).frame(width: 32)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(r.name).font(.body.weight(.medium)).lineLimit(1)
+                                    Text(r.folder).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                                }
+                                Spacer()
+                                Text(r.modified, format: .relative(presentation: .named)).font(.caption).foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 6)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            Button("Open") { store.openProject(at: r.path) }
+                            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: r.path)]) }
+                            Button("Remove from List") { store.forgetRecent(r.path) }
+                        }
+                    }
+                    .listStyle(.inset)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .onAppear { store.refreshRecents() }
+    }
+}
+
+/// Bang On Editor › Settings…: the Pexels key for stock footage.
+struct SettingsView: View {
+    @State private var key = Stock.apiKey ?? ""
+    @State private var saved = false
+
+    var body: some View {
+        Form {
+            Section("Stock footage (Pexels)") {
+                SecureField("API key", text: $key)
+                Text("Lets Ask download stock clips for B-roll and graphics. Free: sign up at pexels.com/api and paste the key here.")
+                    .font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    Button("Save") { Stock.saveKey(key); saved = true }
+                    if saved { Text(Stock.apiKey == nil ? "Removed" : "Saved").font(.caption).foregroundStyle(.secondary) }
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 480)
     }
 }
 
@@ -97,6 +187,36 @@ struct ContentView: View {
     @State private var dropTarget = false
 
     var body: some View {
+        Group {
+            if store.project == nil && !store.busy { StartView(store: store) } else { editor }
+        }
+        .onDrop(of: [.fileURL], isTargeted: $dropTarget) { providers in
+            // Several files dropped together become one project (or join the open one); a project folder opens.
+            let group = DispatchGroup()
+            var urls: [URL] = []
+            let lock = NSLock()
+            for p in providers {
+                group.enter()
+                _ = p.loadObject(ofClass: URL.self) { url, _ in
+                    if let url { lock.lock(); urls.append(url); lock.unlock() }
+                    group.leave()
+                }
+            }
+            group.notify(queue: .main) {
+                let sorted = urls.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+                Task { @MainActor in
+                    if store.project != nil, !sorted.contains(where: { EditorStore.projectFile(in: $0) != nil }) { store.addClips(sorted) } else { store.open(sorted) }
+                }
+            }
+            return true
+        }
+        .overlay { if dropTarget { RoundedRectangle(cornerRadius: 8).stroke(Color.accentColor, lineWidth: 4).padding(4) } }
+        .alert("Something went wrong", isPresented: Binding(get: { store.errorMessage != nil }, set: { if !$0 { store.errorMessage = nil } })) {
+            Button("OK") { store.errorMessage = nil }
+        } message: { Text(store.errorMessage ?? "") }
+    }
+
+    var editor: some View {
         VStack(spacing: 0) {
             toolbar
             Divider()
@@ -139,30 +259,6 @@ struct ContentView: View {
             TimelineView(store: store)
             statusBar
         }
-        .onDrop(of: [.fileURL], isTargeted: $dropTarget) { providers in
-            // Several files dropped together become one project (or join the open one).
-            let group = DispatchGroup()
-            var urls: [URL] = []
-            let lock = NSLock()
-            for p in providers {
-                group.enter()
-                _ = p.loadObject(ofClass: URL.self) { url, _ in
-                    if let url { lock.lock(); urls.append(url); lock.unlock() }
-                    group.leave()
-                }
-            }
-            group.notify(queue: .main) {
-                let sorted = urls.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
-                Task { @MainActor in
-                    if store.project != nil { store.addClips(sorted) } else { store.importClips(sorted) }
-                }
-            }
-            return true
-        }
-        .overlay { if dropTarget { RoundedRectangle(cornerRadius: 8).stroke(Color.accentColor, lineWidth: 4).padding(4) } }
-        .alert("Something went wrong", isPresented: Binding(get: { store.errorMessage != nil }, set: { if !$0 { store.errorMessage = nil } })) {
-            Button("OK") { store.errorMessage = nil }
-        } message: { Text(store.errorMessage ?? "") }
     }
 
     var toolbar: some View {
@@ -172,7 +268,8 @@ struct ContentView: View {
                 Text("\(a.width)×\(a.height) · \(String(format: "%.2f", a.fps)) fps").font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
-            Button { store.chooseImport() } label: { Label("Import", systemImage: "square.and.arrow.down") }
+            Button { store.closeProject() } label: { Label("Projects", systemImage: "square.grid.2x2") }.help("All projects (⇧⌘W)")
+            Button { store.chooseImport() } label: { Label("New", systemImage: "plus") }.help("New project from clips (⌘I)")
             if store.project != nil {
                 Picker("Pacing", selection: Binding(get: { store.project?.pacing ?? .tight }, set: { store.setPacing($0) })) {
                     ForEach(Pacing.allCases, id: \.self) { Text($0.label).tag($0) }

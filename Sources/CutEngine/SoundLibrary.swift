@@ -56,8 +56,12 @@ public struct SoundLibrary: Codable {
         return dir + "/sound-library.json"
     }
 
+    /// The editor's own pack of clean one-shot effects (pops, clicks, hits, whooshes, dings, glitches, risers),
+    /// installed with the app. Made in code or fitted from CC0 recordings: free to use anywhere.
+    public static var packFolder: String { NSHomeDirectory() + "/Library/Application Support/BangOnEditor/Sounds" }
+
     public static var defaultFolders: [String] {
-        [NSHomeDirectory() + "/Downloads", NSHomeDirectory() + "/Music"].filter { FileManager.default.fileExists(atPath: $0) }
+        [NSHomeDirectory() + "/Downloads", NSHomeDirectory() + "/Music", packFolder].filter { FileManager.default.fileExists(atPath: $0) }
     }
 
     /// The saved library, rescanned when older than a day (or forced).
@@ -108,13 +112,22 @@ public struct SoundLibrary: Codable {
     /// One of this kind, varied: avoids the ones already used in the edit, shortest-fitting first for hits.
     public func pick(_ kind: String, avoiding used: Set<String>) -> Entry? {
         let k = kind.lowercased()
-        let pool = entries.filter { $0.kind == k || $0.kind.contains(k) || k.contains($0.kind) }
+        var pool = entries.filter { $0.kind == k || $0.kind.contains(k) || k.contains($0.kind) }
         guard !pool.isEmpty else { return nil }
+        // Short hits read best as one clean sound: the editor's own pack first (library packs often hold
+        // several pops in one file, or a long tail).
+        if ["pop", "click", "ding", "camera", "glitch"].contains(k) {
+            let own = pool.filter { $0.path.hasPrefix(Self.packFolder + "/") }
+            if !own.isEmpty { pool = own }
+        }
         let fresh = pool.filter { !used.contains($0.path) }
         let list = fresh.isEmpty ? pool : fresh
         // Hits and pops: short ones read cleanly; whooshes: around a second.
         let target: Double = ["impact", "pop", "click", "ding", "camera"].contains(k) ? 1.2 : k == "whoosh" ? 1.2 : 3
-        return list.min { abs($0.duration - target) < abs($1.duration - target) || (abs($0.duration - target) == abs($1.duration - target) && $0.path < $1.path) }
+        return list.min { a, b in
+            let da = abs(a.duration - target), db = abs(b.duration - target)
+            return da < db || (da == db && a.path < b.path)
+        }
     }
 
     /// Copies effects the edit uses from the library folders into the project's own sfx folder and points the

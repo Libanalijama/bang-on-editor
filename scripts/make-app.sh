@@ -30,5 +30,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict></plist>
 PLIST
+# The editor's own one-shot sound effects, where the sound library looks for them.
+SOUNDS="$HOME/Library/Application Support/BangOnEditor/Sounds"
+mkdir -p "$SOUNDS" && rsync -a --exclude '._*' "$ROOT/Sounds/" "$SOUNDS/"
 codesign --force --sign - "$APP" >/dev/null
 echo "$APP"

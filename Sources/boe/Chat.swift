@@ -77,6 +77,26 @@ func runChat(_ args: [String]) {
         do { answer = try EditAgent.ask(request, context: ctx) } catch { print("AI failed: \(error.localizedDescription)"); exit(1) }
     }
     let secs = Date().timeIntervalSince(t0)
+    if CommandLine.arguments.contains("--plan-only") {
+        // Shows what the AI would do, without doing it.
+        print(String(format: "[%@ · %.1fs · mode %@]", answer.provider, secs, answer.mode))
+        print("REPLY  \(answer.reply)")
+        let e = JSONEncoder(); e.outputFormatting = [.prettyPrinted, .withoutEscapingSlashes]
+        print(String(decoding: try! e.encode(answer.operations), as: UTF8.self))
+        exit(0)
+    }
+    // Stock footage the answer asks for: downloaded and added as B-roll before the steps are applied (as the app does).
+    if answer.mode == "apply", answer.operations.contains(where: { $0.op == "stock" || ($0.op == "graphic" && !($0.stock ?? []).isEmpty) }) {
+        let sema = DispatchSemaphore(value: 0)
+        var prep: (ops: [EditAgent.Operation], media: [MediaAsset], notes: [String]) = (answer.operations, [], [])
+        let ops = answer.operations
+        Task.detached { prep = await Stock.prepare(ops, projectDir: dir) { print("…", $0) }; sema.signal() }
+        sema.wait()
+        answer.operations = prep.ops
+        Stock.attach(prep.media, to: &project)
+        for m in prep.media { print("STOCK  \(m.fileName) (\(String(format: "%.1fs", m.duration)))") }
+        for n in prep.notes { print("STOCK FAILED \(n)") }
+    }
 
     history.append(EditAgent.Turn(role: "user", text: request))
     var turn = EditAgent.Turn(role: "editor", text: answer.reply)

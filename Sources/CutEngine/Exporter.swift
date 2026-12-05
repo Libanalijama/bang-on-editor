@@ -120,7 +120,7 @@ public enum CompositionBuilder {
             frameDuration = CMTime(value: CMTimeValue(first.fpsDen), timescale: CMTimeScale(first.fpsNum))
         }
         // Each layer: which track, its time range on the timeline and the transform that fits it to the frame.
-        struct Layer { var track: AVMutableCompositionTrack; var from: Double; var to: Double; var tf: CGAffineTransform; var fadeOut: Double; var top: Bool; var z = 0; var asset: String? = nil }
+        struct Layer { var track: AVMutableCompositionTrack; var from: Double; var to: Double; var tf: CGAffineTransform; var fadeOut: Double; var top: Bool; var z = 0; var asset: String? = nil; var effect: String? = nil }
         var layers: [Layer] = []
         func fit(_ tf: CGAffineTransform, _ size: CGSize) -> CGAffineTransform {
             let r = CGRect(origin: .zero, size: size).applying(tf)
@@ -167,7 +167,7 @@ public enum CompositionBuilder {
                 if let i = oLanes.firstIndex(where: { $0.end <= start + 1e-6 }) { lane = i } else { oLanes.append((try track(.video), 0)); lane = oLanes.count - 1 }
                 if (try? oLanes[lane].track.insertTimeRange(CMTimeRange(start: ct(o.srcIn), duration: ct(len)), of: srcV, at: ct(start))) != nil {
                     oLanes[lane].end = start + len
-                    layers.append(Layer(track: oLanes[lane].track, from: start, to: start + len, tf: fit(tf, size), fadeOut: 0, top: true, z: 1))
+                    layers.append(Layer(track: oLanes[lane].track, from: start, to: start + len, tf: fit(tf, size), fadeOut: 0, top: true, z: 1, effect: o.effect))
                 }
             }
             if let srcA, o.volume > 0 {
@@ -242,7 +242,9 @@ public enum CompositionBuilder {
         let cuts = Set(edges.filter { $0 >= 0 && $0 <= total }.map { ($0 * 600).rounded() / 600 }).sorted()
         var instructions: [AVMutableVideoCompositionInstruction] = []
         // The editor's own compositor grades the footage and burns in subtitles; otherwise AVFoundation's.
-        let grading = project.grade.isActive || burn != nil
+        let moves = project.placedTransitions.filter { Transition.kinds.contains($0.transition.kind) }
+            .map { (at: $0.at, kind: $0.transition.kind, duration: $0.transition.duration) }
+        let grading = project.grade.isActive || burn != nil || !moves.isEmpty || layers.contains { $0.effect != nil }
         for (a, b) in zip(cuts, cuts.dropFirst()) {
             let mid = (a + b) / 2
             let here = layers.filter { $0.from <= mid && $0.to > mid }
@@ -253,6 +255,8 @@ public enum CompositionBuilder {
                 g.grade = project.grade
                 g.burn = burn
                 if project.grade.isActive { for l in here where l.z == 0 { if let id = l.asset { g.graded[l.track.trackID] = id } } }
+                for l in here { if let fx = l.effect { g.effects[l.track.trackID] = fx } }
+                g.transitions = moves.filter { $0.at + $0.duration / 2 > a && $0.at - $0.duration / 2 < b }
                 ins = g
             } else { ins = AVMutableVideoCompositionInstruction() }
             ins.timeRange = CMTimeRange(start: ct(a), end: ct(b))

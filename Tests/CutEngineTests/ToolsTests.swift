@@ -1,0 +1,100 @@
+import AVFoundation
+import CoreImage
+import XCTest
+@testable import CutEngine
+
+/// Stage 11: effects on B-roll, transitions, the editor's own sounds, stock steps and graphics' missing files.
+final class ToolsTests: XCTestCase {
+    let asset = MediaAsset(id: "a", path: "/tmp/a.mov", duration: 20, fpsNum: 25, fpsDen: 1,
+                           width: 1920, height: 1080, hasAudio: true, startTimecodeFrames: nil, startTimecode: nil)
+
+    func pixel(_ img: CIImage) -> [Int] {
+        var px = [UInt8](repeating: 0, count: 4)
+        GradingCompositor.context.render(img, toBitmap: &px, rowBytes: 4, bounds: CGRect(x: 4, y: 4, width: 1, height: 1),
+                                         format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+        return px.prefix(3).map(Int.init)
+    }
+    let red = CIImage(color: CIColor(red: 0.8, green: 0.2, blue: 0.2)).cropped(to: CGRect(x: 0, y: 0, width: 16, height: 16))
+
+    func testBlackAndWhiteAndFlickerLooks() {
+        let bw = pixel(ClipEffect.apply(red, "bw", t: 0))
+        XCTAssertLessThan(abs(bw[0] - bw[2]), 4, "grey: \(bw)")
+        // Flicker is black and white, changes over time, and is the same every time it's rendered.
+        let a = pixel(ClipEffect.apply(red, "flicker", t: 0.0)), b = pixel(ClipEffect.apply(red, "flicker", t: 0.5))
+        XCTAssertLessThan(abs(a[0] - a[2]), 12)
+        XCTAssertEqual(a, pixel(ClipEffect.apply(red, "flicker", t: 0.0)))
+        let frames = (0..<24).map { pixel(ClipEffect.apply(red, "flicker", t: Double($0) / 12))[1] }
+        XCTAssertGreaterThan(frames.max()! - frames.min()!, 20, "brightness jumps: \(frames), \(b)")
+    }
+
+    func testTransitionsOnlyInsideTheirWindow() {
+        let list = [(at: 2.0, kind: "flash", duration: 0.4)]
+        XCTAssertEqual(pixel(ClipEffect.transition(red, at: 1.0, list)), pixel(red))
+        XCTAssertGreaterThan(pixel(ClipEffect.transition(red, at: 2.0, list))[1], 240, "white at the moment itself")
+        let g = pixel(ClipEffect.transition(red, at: 2.0, [(at: 2.0, kind: "glitch", duration: 0.4)]))
+        XCTAssertNotEqual(g, pixel(red))
+    }
+
+    func project() -> (Project, [String: MediaAnalysis]) {
+        var p = Project(name: "t", media: [asset], clips: [Clip(assetId: "a", srcIn: 0, srcOut: 10)], removed: [], pacing: .tight)
+        p.broll = []
+        let words = (0..<10).map { Word(text: "w\($0)", start: Double($0), end: Double($0) + 0.8) }
+        let an = MediaAnalysis(assetId: "a", envelope: [Float](repeating: -25, count: 1000), hop: 0.01, noiseFloorDb: -74, speechLevelDb: -25,
+                               thresholdDb: -55, speech: [TimeSpan(0, 10)], words: words)
+        return (p, ["a": an])
+    }
+
+    func testTransitionStepsAndTheirPlace() throws {
+        var (p, an) = project()
+        let ops = try JSONDecoder().decode([EditAgent.Operation].self, from: Data(#"[{"op":"transition","index":3,"style":"whip"},{"op":"transition","index":5,"style":"spin"}]"#.utf8))
+        let out = EditAgent.apply(ops, to: p, analyses: an)
+        p = out.project
+        XCTAssertEqual(p.transitions.count, 1)
+        XCTAssertEqual(out.rejected.count, 1, "unknown kind refused")
+        XCTAssertEqual(p.placedTransitions.first?.at ?? -1, 3, accuracy: 0.01)
+        // Survives saving.
+        let back = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(p))
+        XCTAssertEqual(back.transitions, p.transitions)
+    }
+
+    func testStockWithoutDownloadIsReportedNotSilent() throws {
+        let (p, an) = project()
+        let ops = try JSONDecoder().decode([EditAgent.Operation].self, from: Data(#"[{"op":"stock","query":"robot arm","from":2,"to":4}]"#.utf8))
+        let out = EditAgent.apply(ops, to: p, analyses: an)
+        XCTAssertTrue(out.project.overlays.isEmpty)
+        XCTAssertEqual(out.rejected.count, 1)
+    }
+
+    func testBrollByIdWithEffect() throws {
+        var (p, an) = project()
+        let b = MediaAsset(id: "b", path: "/tmp/b.mov", duration: 8, fpsNum: 25, fpsDen: 1, width: 1920, height: 1080,
+                           hasAudio: false, startTimecodeFrames: nil, startTimecode: nil)
+        Stock.attach([b], to: &p)
+        XCTAssertFalse(p.storyOrder.contains { $0.id == "b" }, "stock is B-roll, not story")
+        let ops = try JSONDecoder().decode([EditAgent.Operation].self, from: Data(#"[{"op":"broll","asset":"b","from":2,"to":4,"effect":"flicker"},{"op":"effect","id":"b1","effect":"sepia"}]"#.utf8))
+        let out = EditAgent.apply(ops, to: p, analyses: an)
+        XCTAssertEqual(out.project.overlays.first?.effect, "sepia", "\(out.rejected)")
+    }
+
+    func testOwnPackFirstForPops() {
+        let pack = SoundLibrary.packFolder
+        let lib = SoundLibrary(entries: [.init(path: "/x/Downloads/Pop Pack.wav", duration: 1.1, kind: "pop"),
+                                         .init(path: pack + "/Pop Boop.wav", duration: 0.2, kind: "pop")])
+        XCTAssertEqual(lib.pick("pop", avoiding: [])?.path, pack + "/Pop Boop.wav")
+        XCTAssertEqual(SoundLibrary.kind(of: pack + "/Glitch Burst.wav"), "glitch")
+        XCTAssertEqual(SoundLibrary.kind(of: pack + "/Camera Shutter Snap.wav"), "camera")
+        XCTAssertEqual(SoundLibrary.kind(of: pack + "/Reverse Swell Short.wav"), "reverse")
+    }
+
+    func testMissingGraphicAssetsAreCopiedFromTheProject() throws {
+        let proj = NSTemporaryDirectory() + "p-\(UUID().uuidString)"
+        let g = proj + "/graphics/g1"
+        try FileManager.default.createDirectory(atPath: g + "/compositions", withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: proj + "/broll", withIntermediateDirectories: true)
+        try Data([1]).write(to: URL(fileURLWithPath: proj + "/broll/founder.mp4"))
+        try "<video src=\"./assets/founder.mp4\"></video><img src='assets/nothere.png'>".write(toFile: g + "/compositions/a.html", atomically: true, encoding: .utf8)
+        try "<html></html>".write(toFile: g + "/index.html", atomically: true, encoding: .utf8)
+        XCTAssertEqual(GraphicStudio.fillMissingAssets(g), ["founder.mp4"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: g + "/assets/founder.mp4"))
+    }
+}

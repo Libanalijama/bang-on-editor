@@ -37,6 +37,8 @@ public struct Graphic: Codable, Equatable, Identifiable {
     public var nudge: Nudge?
     /// Text or colours were changed by hand since the last render: rendered again at export.
     public var needsRender: Bool?
+    /// Video or picture files the graphic shows inside it (a split screen of stock clips): copied into its assets.
+    public var files: [String]?
 
     public struct Nudge: Codable, Equatable {
         /// Shares of the frame (+ right, + down) and size (1 = as designed).
@@ -152,6 +154,11 @@ public enum GraphicStudio {
             _ = try run(git, ["checkout", "-q", "v\(g.version)", "--", "."], cwd: dir)
             _ = try run(git, ["clean", "-fdq"], cwd: dir)
         }
+        for f in g.files ?? [] where fm.fileExists(atPath: f) {
+            try? fm.createDirectory(atPath: dir + "/assets", withIntermediateDirectories: true)
+            let dest = dir + "/assets/" + (f as NSString).lastPathComponent
+            if !fm.fileExists(atPath: dest) { try? fm.copyItem(atPath: f, toPath: dest) }
+        }
         if let logo = project.brand.logo, fm.fileExists(atPath: logo) {
             try? fm.createDirectory(atPath: dir + "/assets", withIntermediateDirectories: true)
             let dest = dir + "/assets/" + (logo as NSString).lastPathComponent
@@ -248,10 +255,40 @@ public enum GraphicStudio {
 
     static func render(_ npx: String, dir: String, to movie: String, duration: Double) throws {
         try? FileManager.default.removeItem(atPath: movie)
+        fillMissingAssets(dir)
         let r = try run(npx, ["--yes", hyperframes, "render", "--format", "mov", "--quality", "delivery", "--fps", "\(fps)",
                               "-o", movie, "--quiet"], timeout: 1800, cwd: dir)
         guard FileManager.default.fileExists(atPath: movie) else { throw EngineError.toolFailed("hyperframes render", r.status, String((r.stderr + r.stdout).suffix(2000))) }
         try verify(movie, duration: duration)
+    }
+
+    /// Files the graphic's pages point at in assets/ but that aren't there (a designer that named a clip and
+    /// never copied it): found by name in the project (its broll folder, the graphic's own files, the project
+    /// folder) and copied in, so the render doesn't fail with "source missing". Returns what was copied.
+    @discardableResult
+    public static func fillMissingAssets(_ dir: String) -> [String] {
+        let fm = FileManager.default
+        let projectDir = ((dir as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent
+        var pages = [dir + "/index.html"]
+        pages += ((try? fm.contentsOfDirectory(atPath: dir + "/compositions")) ?? []).filter { $0.hasSuffix(".html") }.map { dir + "/compositions/" + $0 }
+        var wanted = Set<String>()
+        let re = try! NSRegularExpression(pattern: #"(?:\.\./|\./)?assets/([^"'\)\s?#]+)"#)
+        for page in pages {
+            guard let s = try? String(contentsOfFile: page, encoding: .utf8) else { continue }
+            for m in re.matches(in: s, range: NSRange(s.startIndex..., in: s)) {
+                if let r = Range(m.range(at: 1), in: s) { wanted.insert(String(s[r]).removingPercentEncoding ?? String(s[r])) }
+            }
+        }
+        var copied: [String] = []
+        for name in wanted where !fm.fileExists(atPath: dir + "/assets/" + name) {
+            let base = (name as NSString).lastPathComponent
+            let places = [projectDir + "/broll", projectDir, projectDir + "/sfx"]
+            guard let src = places.map({ $0 + "/" + base }).first(where: { fm.fileExists(atPath: $0) }) else { continue }
+            let dest = dir + "/assets/" + name
+            try? fm.createDirectory(atPath: (dest as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+            if (try? fm.copyItem(atPath: src, toPath: dest)) != nil { copied.append(base) }
+        }
+        return copied
     }
 
     /// Renders the folder as it is now (after text or colour changes made by hand) as a new version.
@@ -493,6 +530,7 @@ public enum GraphicStudio {
         ## House style
         \(p.brand.isEmpty ? "None set: design what suits this video and the brief." : p.brand.summary)
         \(p.brand.logo.map { "The logo is in assets/\(($0 as NSString).lastPathComponent)." } ?? "")
+        \((g.files ?? []).isEmpty ? "" : "Footage for this graphic, already in assets/ (use it with <video src=\"assets/NAME\" muted playsinline>, in this order): " + (g.files ?? []).map { ($0 as NSString).lastPathComponent }.joined(separator: ", ") + ".")
         """
         // What else is on screen meanwhile, so graphics don't pile on top of each other.
         if let me = p.timelineTime(asset: g.anchorAsset, source: g.anchorSource) {
