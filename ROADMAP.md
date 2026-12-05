@@ -285,6 +285,35 @@ made from scratch for each request, able to copy any creator's style. Rebuilt:
 - Proxies for a full 76-minute camera weren't made in this test; from the 16-minute measurement expect ~13 min each.
 - No owner sign-off yet on the acceptance video (Projects/cams/yt.mov).
 
+## Stage 10 — finishing (done)
+- **Plain subtitles by default**: white text with a soft shadow, fixed place, no animation; same font and position
+  in the preview and the export (burned in by the compositor). Spelling fixes per word (`fix_word`). Designed
+  captions only when asked.
+- **Live graphics**: the preview plays each graphic from its own HyperFrames files in a web view, in step with the
+  playhead. Text, colour, size and position changes show in about a second; the render happens at export.
+  Words split into one span per letter are edited as one word; composition-variable text is changed too.
+- **Colour**: looks (natural, warm, cool, cinematic, punchy, moody, B&W), exposure/contrast/saturation/warmth/tint/
+  vignette, .cube LUTs, and a gentle camera match. Graded only on the story footage; graphics and subtitles keep
+  their colours.
+- **Sound effects library**: real recordings from Downloads/Music sorted into 13 kinds (180 found here); Ask places
+  them by kind; the ones used are copied into the project's sfx folder so the project stands alone.
+- **Premiere / Resolve export**: FCP7 XML (cut, zoom keyframes, B-roll, graphics, dialogue, sounds with levels), plus
+  OTIO and an .srt.
+- **Smooth motion**: the designer is told to use smooth eases (no back/elastic/bounce unless asked); a static check
+  and a measured overshoot check on the render each get one fix pass. Reference videos are measured for how their
+  text enters (dense frames) and the designer sees those strips.
+- `boe still <project> <seconds> <out.png> [--look name]`: one preview frame built exactly as the app builds it.
+- 64 engine tests.
+
+### Stage 10 gaps (honest)
+- Premiere import of the XML not tried in Premiere itself yet; zoom centre units unverified.
+- Graphics sometimes have no exit animation; placement can still cover things (the TV logo in yt10).
+- Camera match is a heuristic (average colour), not a real colour-chart match.
+- A sound left in Downloads blocks the preview while macOS waits for the Downloads permission prompt
+  (new picks are copied into the project; yt10's existing ones get copied once access is allowed).
+- Subtitles use the transcript as heard ("you've to got work hard"); wrong words need `fix_word`.
+- The Raphae/Raphael spelling is the owner's call.
+
 ### Biggest risks
 1. "High-end" is taste, not a feature: it needs tuning on real footage over weeks, after the build.
 2. Multicam sync fails in some conditions (no scratch audio, drift on long takes, loud rooms).
@@ -304,3 +333,4 @@ made from scratch for each request, able to copy any creator's style. Rebuilt:
 | Stage 6 redo (from scratch) | ~25 min build + 3 real designs (~2.5 min each) | 28% (66→94%) | 4% (22→26%) |
 | Stage 7 (sound and captions) | ~14 min | 9% (6→15%) | 1% (28→29%) |
 | Stages 8+9 (style, zooms, scale, acceptance edit) | ~4 h 27 min (06:12–10:39 UTC; most of it unattended renders) | crossed a window reset (19%→reset, then 0→29%) | 9% (30→39%) |
+| Stage 10 (finishing) | ~1 h 15 min (10:45–12:00 UTC) | 56% (29→85%) | 8% (39→47%) |

@@ -27,10 +27,13 @@ struct LiveGraphicsLayer: NSViewRepresentable {
         override var isFlipped: Bool { true }
     }
 
-    @MainActor final class Coordinator {
+    @MainActor final class Coordinator: NSObject, WKNavigationDelegate {
         var views: [String: WKWebView] = [:]
         var stamps: [String: Date] = [:]
         var lastCheck: [String: Date] = [:]
+        var lastT: [ObjectIdentifier: Double] = [:]
+        var timer: Timer?
+        var graphicsDir: String?
         let handler = GraphicFiles()
         lazy var runtime: WKUserScript? = {
             guard let p = GraphicStudio.runtimeScript(), let js = try? String(contentsOfFile: p, encoding: .utf8) else { return nil }
@@ -40,6 +43,16 @@ struct LiveGraphicsLayer: NSViewRepresentable {
         func update(in host: NSView, store: EditorStore, rect: CGRect) {
             guard let p = store.project, let dir = store.projectDir, runtime != nil else { clear(); return }
             handler.root = dir + "/graphics"
+            graphicsDir = dir
+            if timer == nil {
+                // Files changed by hand or by the designer show even while the playhead stands still.
+                timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, let d = self.graphicsDir else { return }
+                        for (id, web) in self.views where !web.isHidden { self.reloadIfChanged(id, web, dir: d) }
+                    }
+                }
+            }
             let t = store.currentTime
             let live = store.liveGraphicIDs
             var visible = Set<String>()
@@ -56,7 +69,9 @@ struct LiveGraphicsLayer: NSViewRepresentable {
                 if abs(web.pageZoom - k * n.scale) > 1e-3 { web.pageZoom = k * n.scale }
                 web.isHidden = false
                 reloadIfChanged(g.id, web, dir: dir)
-                web.evaluateJavaScript("window.__player && window.__player.renderSeek(\(max(0, t - start)))", completionHandler: nil)
+                let local = max(0, t - start)
+                lastT[ObjectIdentifier(web)] = local
+                web.evaluateJavaScript("window.__player && window.__player.renderSeek(\(local))", completionHandler: nil)
             }
             for (id, web) in views where !visible.contains(id) { web.isHidden = true }
             // Graphics that are gone for good.
@@ -70,6 +85,8 @@ struct LiveGraphicsLayer: NSViewRepresentable {
             cfg.mediaTypesRequiringUserActionForPlayback = .all
             let web = WKWebView(frame: .zero, configuration: cfg)
             web.setValue(false, forKey: "drawsBackground")
+            web.navigationDelegate = self
+            web.isInspectable = true
             web.load(URLRequest(url: URL(string: "bangon://\(id)/index.html")!))
             host.addSubview(web)
             views[id] = web
@@ -88,6 +105,14 @@ struct LiveGraphicsLayer: NSViewRepresentable {
             }
             if let s = stamps[id], sub > s { web.reload() }
             stamps[id] = sub
+        }
+
+        /// After a (re)load the player comes up a moment later: show the frame at the playhead as soon as it does.
+        nonisolated func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            MainActor.assumeIsolated {
+                let t = lastT[ObjectIdentifier(webView)] ?? 0
+                webView.evaluateJavaScript("(function s(n){ if (window.__player && window.__playerReady) window.__player.renderSeek(\(t)); else if (n < 100) setTimeout(function(){ s(n+1) }, 30); })(0)", completionHandler: nil)
+            }
         }
 
         func clear() { views.values.forEach { $0.removeFromSuperview() }; views = [:] }

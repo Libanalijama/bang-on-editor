@@ -280,7 +280,12 @@ public enum GraphicStudio {
         var out: [String] = []
         for f in files(projectDir, id) {
             guard let s = try? String(contentsOfFile: f, encoding: .utf8) else { continue }
-            let body = s.replacingOccurrences(of: "(?s)<script.*?</script>|<style.*?</style>|<!--.*?-->", with: "", options: .regularExpression)
+            var body = s.replacingOccurrences(of: "(?s)<script.*?</script>|<style.*?</style>|<!--.*?-->", with: "", options: .regularExpression)
+            // Words the designer split into one span per letter: offered whole, by their label.
+            for (label, range) in splitWords(body).reversed() {
+                if !out.contains(label) { out.append(label) }
+                body = (body as NSString).replacingCharacters(in: range, with: "")
+            }
             let re = try! NSRegularExpression(pattern: ">([^<>]*[A-Za-z0-9][^<>]*)<")
             for m in re.matches(in: body, range: NSRange(body.startIndex..., in: body)) {
                 let t = (body as NSString).substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -316,11 +321,38 @@ public enum GraphicStudio {
                 // Only shown text: between tags, and in data-var-text values.
                 let esc = NSRegularExpression.escapedPattern(for: old)
                 s = s.replacingOccurrences(of: ">(\\s*)\(esc)(\\s*)<", with: ">$1\(NSRegularExpression.escapedTemplate(for: new))$2<", options: .regularExpression)
-                s = s.replacingOccurrences(of: "data-var-text=\"\(old)\"", with: "data-var-text=\"\(new)\"")
+                // Composition variables' defaults (data-var-text elements show these, not their own text).
+                let jsonOld = old.replacingOccurrences(of: "\"", with: "\\\""), jsonNew = new.replacingOccurrences(of: "\"", with: "\\\"")
+                s = s.replacingOccurrences(of: "\"default\":\"\(jsonOld)\"", with: "\"default\":\"\(jsonNew)\"")
+                // A word split into letter spans: rebuild the letters, keeping their classes.
+                for (label, range) in splitWords(s).reversed() where label == old {
+                    s = (s as NSString).replacingCharacters(in: range, with: rebuildLetters((s as NSString).substring(with: range), old: old, new: new))
+                }
             }
             if s != before { try? s.write(toFile: f, atomically: true, encoding: .utf8); changed = true }
         }
         return changed
+    }
+
+    /// Elements with an aria-label whose content is letter spans, e.g. <div aria-label="WORK HARD"><span class="l">W</span>…</div>.
+    static func splitWords(_ s: String) -> [(String, NSRange)] {
+        let re = try! NSRegularExpression(pattern: "(?s)<(\\w+)[^>]*aria-label=\"([^\"]+)\"[^>]*>((?:\\s*<span[^>]*>[^<]?</span\\s*>)+)\\s*</\\1>")
+        return re.matches(in: s, range: NSRange(s.startIndex..., in: s)).map { ((s as NSString).substring(with: $0.range(at: 2)), $0.range) }
+    }
+
+    static func rebuildLetters(_ element: String, old: String, new: String) -> String {
+        let ns = element as NSString
+        func cls(_ pattern: String) -> String? {
+            guard let m = try! NSRegularExpression(pattern: pattern).firstMatch(in: element, range: NSRange(location: 0, length: ns.length)) else { return nil }
+            return ns.substring(with: m.range(at: 1))
+        }
+        let letter = cls("<span([^>]*)>[^<\\s]</span") ?? ""
+        let space = cls("<span([^>]*)></span").map { "<span\($0)></span>" } ?? "<span\(letter)> </span>"
+        let esc: (Character) -> String = { c in c == "<" ? "&lt;" : c == ">" ? "&gt;" : c == "&" ? "&amp;" : String(c) }
+        let spans = new.map { c in c == " " ? space : "<span\(letter)>\(esc(c))</span>" }.joined()
+        let open = ns.substring(to: ns.range(of: ">").location + 1).replacingOccurrences(of: "aria-label=\"\(old)\"", with: "aria-label=\"\(new.replacingOccurrences(of: "\"", with: "&quot;"))\"")
+        let close = ns.substring(from: ns.range(of: "</", options: .backwards).location)
+        return open + spans + close
     }
 
     static func files(_ projectDir: String, _ id: String) -> [String] {

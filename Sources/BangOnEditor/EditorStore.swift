@@ -1216,6 +1216,7 @@ final class EditorStore: ObservableObject {
         if let p = project, let dir = projectDir { ProjectFiles.snapshot(p, path: projectFile ?? dir + "/project.json", force: true) }
         checkpoint()
         project = out.project
+        if let dir = projectDir, var p = project, SoundLibrary.adopt(&p, projectDir: dir) > 0 { project = p }
         aimPunches()
         turn.applied = out.applied
         turn.previewAt = out.previewAt

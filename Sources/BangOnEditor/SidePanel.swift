@@ -546,13 +546,21 @@ struct InstantEdits: View {
     @State private var texts: [String] = []
     @State private var edited: [String: String] = [:]
     @State private var colors: [String] = []
+    @State private var pending: DispatchWorkItem?
 
     var body: some View {
         DisclosureGroup("Quick changes (instant)") {
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(texts, id: \.self) { t in
-                    TextField("", text: Binding(get: { edited[t] ?? t }, set: { edited[t] = $0 }))
-                        .onSubmit { commit(t) }
+                    TextField("", text: Binding(get: { edited[t] ?? t }, set: { v in
+                        edited[t] = v
+                        // Applied a moment after typing stops, as well as on Return.
+                        pending?.cancel()
+                        let w = DispatchWorkItem { commit(t) }
+                        pending = w
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: w)
+                    }))
+                        .onSubmit { pending?.cancel(); commit(t) }
                 }
                 if !colors.isEmpty {
                     HStack {

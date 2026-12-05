@@ -116,4 +116,26 @@ public struct SoundLibrary: Codable {
         let target: Double = ["impact", "pop", "click", "ding", "camera"].contains(k) ? 1.2 : k == "whoosh" ? 1.2 : 3
         return list.min { abs($0.duration - target) < abs($1.duration - target) || (abs($0.duration - target) == abs($1.duration - target) && $0.path < $1.path) }
     }
+
+    /// Copies effects the edit uses from the library folders into the project's own sfx folder and points the
+    /// edit at the copies, so a project never depends on Downloads (or its privacy prompt) and moves as one folder.
+    @discardableResult
+    public static func adopt(_ p: inout Project, projectDir: String) -> Int {
+        let fm = FileManager.default, dest = projectDir + "/sfx"
+        let roots = (defaultFolders + cached().folders).map { $0.hasSuffix("/") ? $0 : $0 + "/" }
+        var moved: [String: String] = [:]
+        for f in p.soundFiles where !f.path.hasPrefix(projectDir + "/") && roots.contains(where: { f.path.hasPrefix($0) }) {
+            try? fm.createDirectory(atPath: dest, withIntermediateDirectories: true)
+            var target = dest + "/" + f.name
+            var n = 2
+            while fm.fileExists(atPath: target), (try? fm.attributesOfItem(atPath: target)[.size] as? Int) != (try? fm.attributesOfItem(atPath: f.path)[.size] as? Int) {
+                target = dest + "/" + ((f.name as NSString).deletingPathExtension) + " \(n)." + (f.name as NSString).pathExtension; n += 1
+            }
+            if fm.fileExists(atPath: target) || (try? fm.copyItem(atPath: f.path, toPath: target)) != nil { moved[f.path] = target }
+        }
+        guard !moved.isEmpty else { return 0 }
+        for i in p.soundFiles.indices { if let t = moved[p.soundFiles[i].path] { p.soundFiles[i].path = t } }
+        for i in p.sounds.indices { if let t = moved[p.sounds[i].path] { p.sounds[i].path = t } }
+        return moved.count
+    }
 }

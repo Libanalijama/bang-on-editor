@@ -1,3 +1,5 @@
+import AppKit
+import AVFoundation
 import CutEngine
 import Foundation
 
@@ -14,6 +16,31 @@ if args.count > 1 && args[1] == "sounds" {
     print(String(format: "%d sound effects in %.1fs: ", lib.entries.count, Date().timeIntervalSince(t)) + lib.counts.map { "\($0.0) \($0.1)" }.joined(separator: ", "))
     for k in lib.counts.map(\.0) { if let e = lib.pick(k, avoiding: []) { print("  \(k): e.g. \(e.name) (\(String(format: "%.1fs", e.duration)))") } }
     exit(0)
+}
+if args.count > 4 && args[1] == "still" {
+    // boe still <project.json> <seconds> <out.png> [--look name] [--live]: one preview frame, built exactly as the app plays it.
+    let path = URL(fileURLWithPath: args[2]).standardizedFileURL.path
+    guard var p = try? ProjectFiles.load(path), let t = Double(args[3]) else { print("can't open \(path)"); exit(1) }
+    if let i = args.firstIndex(of: "--look"), i + 1 < args.count, var g = ColorGrade.look(args[i + 1]) { g.cameras = p.grade.cameras; p.grade = g }
+    let sem = DispatchSemaphore(value: 0)
+    Task.detached {
+        do {
+            print("building"); fflush(stdout)
+            let b = try await CompositionBuilder.build(p, proxies: true)
+            print("built", b.videoComposition.map { "\($0.customVideoCompositorClass.map { "\($0)" } ?? "standard")" } ?? "no vc"); fflush(stdout)
+            let gen = AVAssetImageGenerator(asset: b.composition)
+            gen.videoComposition = b.videoComposition
+            gen.requestedTimeToleranceBefore = .zero; gen.requestedTimeToleranceAfter = .zero
+            let (img, _) = try await gen.image(at: CMTime(seconds: t, preferredTimescale: 600))
+            let rep = NSBitmapImageRep(cgImage: img)
+            try rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: args[4]))
+            var sum = 0.0; let w = img.width, h = img.height
+            for y in stride(from: 0, to: h, by: max(1, h / 20)) { for x in stride(from: 0, to: w, by: max(1, w / 20)) { if let c = rep.colorAt(x: x, y: y) { sum += Double(c.redComponent + c.greenComponent + c.blueComponent) / 3 } } }
+            print(String(format: "STILL %dx%d mean %.3f -> %@", w, h, sum / 400, args[4]))
+        } catch { print("STILL FAILED \(error)") }
+        sem.signal()
+    }
+    sem.wait(); exit(0)
 }
 if args.count > 2 && args[1] == "proxies" {
     // boe proxies <project.json>: makes playback proxies for big footage, two at a time, and records them.

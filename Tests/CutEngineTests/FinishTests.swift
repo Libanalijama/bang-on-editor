@@ -99,4 +99,45 @@ final class FinishTests: XCTestCase {
         let s = try String(contentsOfFile: dir + "/index.html", encoding: .utf8)
         XCTAssertTrue(s.contains(">GRAFT<") && s.contains("#FFFFFF") && s.contains("'WORK HARD'"), "shown text only; scripts untouched")
     }
+
+    func testLetterSplitWordsEditWhole() throws {
+        let root = NSTemporaryDirectory() + "p-\(UUID().uuidString)"
+        let dir = GraphicStudio.folder(root, "g1") + "/compositions"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try "<div id=\"w\" aria-label=\"GO ON\">\n<span class=\"l\">G</span><span class=\"l\">O</span\n><span class=\"sp\"></span><span class=\"l\">O</span><span class=\"l\">N</span>\n</div><div>TAG</div>".write(toFile: dir + "/a.html", atomically: true, encoding: .utf8)
+        XCTAssertEqual(GraphicStudio.texts(root, "g1"), ["GO ON", "TAG"])
+        XCTAssertTrue(GraphicStudio.replace(root, "g1", text: "GO ON", with: "UP"))
+        let s = try String(contentsOfFile: dir + "/a.html", encoding: .utf8)
+        XCTAssertTrue(s.contains("aria-label=\"UP\"><span class=\"l\">U</span><span class=\"l\">P</span></div>"), s)
+        // A variable's default text changes too (the runtime shows it in place of the element's own text).
+        try "<html data-composition-variables='[{\"id\":\"lead\",\"default\":\"TAG\"}]'></html>".write(toFile: GraphicStudio.folder(root, "g1") + "/index.html", atomically: true, encoding: .utf8)
+        XCTAssertTrue(GraphicStudio.replace(root, "g1", text: "TAG", with: "NEW"))
+        XCTAssertTrue(try String(contentsOfFile: GraphicStudio.folder(root, "g1") + "/index.html", encoding: .utf8).contains("\"default\":\"NEW\""))
+    }
+
+    func testEveryLookKeepsThePicture() {
+        let grey = CIImage(color: CIColor(red: 0.6, green: 0.4, blue: 0.3)).cropped(to: CGRect(x: 0, y: 0, width: 8, height: 8))
+        for name in ["natural", "warm", "cool", "cinematic", "punchy", "moody", "bw"] {
+            var px = [UInt8](repeating: 0, count: 4)
+            GradingCompositor.context.render(ColorGrade.look(name)!.apply(grey, asset: nil), toBitmap: &px, rowBytes: 4,
+                                             bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+            XCTAssertGreaterThan(Int(px[0]) + Int(px[1]) + Int(px[2]), 100, "\(name): \(px)")
+        }
+    }
+
+    func testLibrarySoundsAreCopiedIntoTheProject() throws {
+        let lib = NSHomeDirectory() + "/Music/boe-test-\(UUID().uuidString)"
+        let proj = NSTemporaryDirectory() + "p-\(UUID().uuidString)"
+        try FileManager.default.createDirectory(atPath: lib, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: proj, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: lib) }
+        try Data([1, 2, 3]).write(to: URL(fileURLWithPath: lib + "/Whoosh 1.wav"))
+        var p = project()
+        p.soundFiles = [SoundFile(path: lib + "/Whoosh 1.wav", duration: 1)]
+        p.sounds = [SoundClip(kind: .sfx, path: lib + "/Whoosh 1.wav", duration: 1, anchorAsset: "a", anchorSource: 2)]
+        XCTAssertEqual(SoundLibrary.adopt(&p, projectDir: proj), 1)
+        XCTAssertEqual(p.soundFiles[0].path, proj + "/sfx/Whoosh 1.wav")
+        XCTAssertEqual(p.sounds[0].path, proj + "/sfx/Whoosh 1.wav")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: proj + "/sfx/Whoosh 1.wav"))
+    }
 }

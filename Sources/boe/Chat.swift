@@ -98,6 +98,7 @@ func runChat(_ args: [String]) {
         } else if !out.applied.isEmpty {
             undoStack.append(project)
             project = out.project
+            if SoundLibrary.adopt(&project, projectDir: dir) > 0 { print("SOUNDS copied into the project's sfx folder") }
             turn.applied = out.applied
             jobs = out.graphicJobs
             matchCams = out.matchCameras
