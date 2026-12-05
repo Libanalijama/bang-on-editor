@@ -8,7 +8,8 @@ struct TimelineView: View {
     @ObservedObject var store: EditorStore
     @State private var drag: DragMode?
 
-    enum DragMode { case scrub, trim(clipID: String, left: Bool, startX: CGFloat), overlay(id: String, start: Double, startX: CGFloat, graphic: Bool) }
+    enum DragMode { case scrub, trim(clipID: String, left: Bool, startX: CGFloat), overlay(id: String, start: Double, startX: CGFloat, lane: Lane) }
+    enum Lane { case broll, graphic, sound }
     @State private var overlayShift: (id: String, dx: CGFloat)?
 
     static let ruler: CGFloat = 24
@@ -17,10 +18,12 @@ struct TimelineView: View {
     static let gap: CGFloat = 4
     static let broll: CGFloat = 26          // V2 lane above the story
     static let gfx: CGFloat = 22            // graphics lane above B-roll
+    static let sfx: CGFloat = 22            // A2: music and effects under the dialogue
     static var brollTop: CGFloat { ruler + gfx + gap }
     static var videoTop: CGFloat { brollTop + broll + gap }
     static let leftPad: CGFloat = 12
-    static var height: CGFloat { ruler + gfx + gap + broll + gap + video + gap + audio + 10 }
+    static var soundTop: CGFloat { videoTop + video + gap + audio + gap }
+    static var height: CGFloat { soundTop + sfx + 10 }
 
     var body: some View {
         GeometryReader { geo in
@@ -156,6 +159,9 @@ struct TimelineView: View {
             }
             var inner = ctx
             inner.clip(to: Path(r.insetBy(dx: 4, dy: 0)))
+            if store.staleGraphics.contains(gr.id) && step == nil {
+                ctx.fill(Path(ellipseIn: CGRect(x: r.maxX - 10, y: r.minY + 3, width: 7, height: 7)), with: .color(.yellow))
+            }
             let tag = step.map { " · \($0)…" } ?? (gr.status == .failed ? " · failed" : gr.status == .ready ? (gr.version > 1 ? " · v\(gr.version)" : "") : " · stopped")
             inner.draw(Text(gr.label + tag).font(.system(size: 10, weight: .medium)).foregroundColor(.white),
                        at: CGPoint(x: r.minX + 5, y: r.midY), anchor: .leading)
@@ -182,6 +188,21 @@ struct TimelineView: View {
             }
             cutAt += c.duration
         }
+        // A2: music and effects.
+        let sY = Self.soundTop
+        for (so, s) in store.project?.placedSounds ?? [] {
+            let dx = overlayShift?.id == so.id ? overlayShift!.dx : 0
+            let len = min(so.duration, store.duration - s)
+            let r = CGRect(x: x(s) + dx, y: sY + 2, width: max(4, CGFloat(len) * CGFloat(store.zoom) - 1), height: Self.sfx - 4)
+            let sel = so.id == store.selectedSoundID
+            let base = so.kind == .music ? Color(red: 0.15, green: 0.55, blue: 0.45) : Color(red: 0.8, green: 0.5, blue: 0.15)
+            ctx.fill(Path(roundedRect: r, cornerRadius: 4), with: .color(base.opacity(sel ? 1 : 0.8)))
+            if sel { ctx.stroke(Path(roundedRect: r, cornerRadius: 4), with: .color(.white), lineWidth: 1.5) }
+            var inner = ctx
+            inner.clip(to: Path(r.insetBy(dx: 4, dy: 0)))
+            inner.draw(Text((so.kind == .music ? "♪ " : "◆ ") + so.name).font(.system(size: 10, weight: .medium)).foregroundColor(.white),
+                       at: CGPoint(x: r.minX + 5, y: r.midY), anchor: .leading)
+        }
         // Markers: a flag on the ruler.
         for m in store.project?.markers ?? [] {
             guard let at = store.project?.timelineTime(asset: m.assetId, source: m.source) else { continue }
@@ -195,6 +216,7 @@ struct TimelineView: View {
         ctx.draw(Text("V2").font(.system(size: 9, weight: .bold)).foregroundColor(.white.opacity(0.5)), at: CGPoint(x: 2, y: bY + 6), anchor: .leading)
         ctx.draw(Text("V1").font(.system(size: 9, weight: .bold)).foregroundColor(.white.opacity(0.5)), at: CGPoint(x: 2, y: vY + 6), anchor: .leading)
         ctx.draw(Text("A1").font(.system(size: 9, weight: .bold)).foregroundColor(.white.opacity(0.5)), at: CGPoint(x: 2, y: aY + 6), anchor: .leading)
+        ctx.draw(Text("A2").font(.system(size: 9, weight: .bold)).foregroundColor(.white.opacity(0.5)), at: CGPoint(x: 2, y: sY + 6), anchor: .leading)
     }
 
     // MARK: Interaction
@@ -216,16 +238,23 @@ struct TimelineView: View {
             }
             .onEnded { g in
                 if case .trim(let id, _, _) = drag { store.commitTrim(clipID: id) }
-                else if case .overlay(let id, let s, let sx, let isGraphic) = drag {
+                else if case .overlay(let id, let s, let sx, let lane) = drag {
                     overlayShift = nil
                     let to = s + Double(g.location.x - sx) / store.zoom
-                    if abs(g.location.x - sx) >= 3 { isGraphic ? store.moveGraphic(id, to: to) : store.moveOverlay(id, to: to) }
+                    if abs(g.location.x - sx) >= 3 {
+                        switch lane {
+                        case .graphic: store.moveGraphic(id, to: to)
+                        case .broll: store.moveOverlay(id, to: to)
+                        case .sound: store.moveSound(id, to: to)
+                        }
+                    }
                 }
                 else if case .scrub = drag, abs(g.translation.width) < 3, g.startLocation.y > Self.ruler {
                     // A click on a clip selects it.
                     store.selectedClipID = g.startLocation.y > Self.videoTop ? clipID(at: g.startLocation.x) : nil
                     store.selectedOverlayID = nil
                     store.selectedGraphicID = nil
+                    store.selectedSoundID = nil
                     store.selectedWords = nil
                 }
                 drag = nil
@@ -249,8 +278,8 @@ struct TimelineView: View {
             let time = t(p.x)
             if let (gr, s) = store.project?.placedGraphics.last(where: { time >= $0.start && time < $0.start + $0.graphic.duration }) {
                 store.selectedGraphicID = gr.id
-                store.selectedOverlayID = nil; store.selectedClipID = nil
-                return .overlay(id: gr.id, start: s, startX: p.x, graphic: true)
+                store.selectedOverlayID = nil; store.selectedClipID = nil; store.selectedSoundID = nil
+                return .overlay(id: gr.id, start: s, startX: p.x, lane: .graphic)
             }
             return .scrub
         }
@@ -258,8 +287,18 @@ struct TimelineView: View {
             let time = t(p.x)
             if let (o, s) = store.project?.placedOverlays.last(where: { time >= $0.start && time < $0.start + $0.overlay.duration }) {
                 store.selectedOverlayID = o.id
-                store.selectedClipID = nil; store.selectedGraphicID = nil
-                return .overlay(id: o.id, start: s, startX: p.x, graphic: false)
+                store.selectedClipID = nil; store.selectedGraphicID = nil; store.selectedSoundID = nil
+                return .overlay(id: o.id, start: s, startX: p.x, lane: .broll)
+            }
+            return .scrub
+        }
+        // A2: grab a sound to select and move it.
+        if p.y >= Self.soundTop {
+            let time = t(p.x)
+            if let (so, s) = store.project?.placedSounds.last(where: { time >= $0.start && time < $0.start + $0.sound.duration }) {
+                store.selectedSoundID = so.id
+                store.selectedOverlayID = nil; store.selectedClipID = nil; store.selectedGraphicID = nil
+                return .overlay(id: so.id, start: s, startX: p.x, lane: .sound)
             }
             return .scrub
         }

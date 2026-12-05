@@ -10,6 +10,9 @@ struct SidePanel: View {
             if store.selectedGraphic != nil {
                 GraphicInspector(store: store)
                 Divider()
+            } else if store.selectedSound != nil {
+                SoundInspector(store: store)
+                Divider()
             }
             Picker("", selection: $tab) {
                 Text("Ask").tag(2)
@@ -368,6 +371,13 @@ struct GraphicInspector: View {
                 } else if let m = g.message {
                     Text(m).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
+                if step == nil && store.staleGraphics.contains(g.id) {
+                    HStack {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.yellow)
+                        Text("The words under it changed since it was designed.").font(.caption)
+                        Button("Update to the Edit") { store.updateGraphicToEdit(g.id) }
+                    }
+                }
                 DisclosureGroup("Brief") {
                     ScrollView { Text(([g.brief] + g.revisions.map { "Then: " + $0 }).joined(separator: "\n\n")).textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 120)
@@ -378,7 +388,7 @@ struct GraphicInspector: View {
                     Button("Send", action: send).disabled(change.trimmingCharacters(in: .whitespaces).isEmpty || step != nil)
                 }
                 HStack {
-                    Stepper(String(format: "Length %.1f s", seconds), value: $seconds, in: 0.5...60, step: 0.5)
+                    Stepper(String(format: "Length %.1f s", seconds), value: $seconds, in: 0.5...(g.captions ? 3600 : 60), step: 0.5)
                     if abs(seconds - g.duration) > 0.05 {
                         Button("Retime") { store.reviseSelectedGraphic("", seconds: seconds) }.disabled(step != nil)
                     }
@@ -428,6 +438,57 @@ struct NewGraphicSheet: View {
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Design It") { store.newGraphic(brief: brief, seconds: seconds); dismiss() }
                     .keyboardShortcut(.defaultAction).disabled(brief.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(16)
+        .frame(width: 460)
+    }
+}
+
+/// Level, ducking and fades for the selected music or effect.
+struct SoundInspector: View {
+    @ObservedObject var store: EditorStore
+
+    var body: some View {
+        if let s = store.selectedSound {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text((s.kind == .music ? "♪ " : "◆ ") + s.name).font(.headline).lineLimit(1)
+                    Spacer()
+                    Button { store.selectedSoundID = nil } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.borderless).help("Done")
+                }
+                Stepper(String(format: "Level %+.0f dB", s.gainDb), value: Binding(get: { s.gainDb }, set: { store.setSoundLevel(s.id, gain: $0) }), in: -40...12, step: 1)
+                Stepper(s.duckDb > 0 ? String(format: "Dips %.0f dB under speech", s.duckDb) : "No dip under speech",
+                        value: Binding(get: { s.duckDb }, set: { store.setSoundLevel(s.id, duck: $0) }), in: 0...40, step: 2)
+                HStack {
+                    Text(String(format: "%.1f s", s.duration)).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Remove") { store.removeSelectedSound() }
+                }
+            }
+            .controlSize(.small)
+            .padding(10)
+        }
+    }
+}
+
+/// Designed captions for the whole edit, in whatever style the editor describes.
+struct CaptionsSheet: View {
+    @ObservedObject var store: EditorStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var brief = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Captions for the whole edit").font(.headline)
+            Text("Describe the style: e.g. MrBeast — big bold white words with a black outline, one or two words at a time, the spoken word pops yellow. Or clean lower-third subtitles. Every word is timed to the speech. A plain .srt file is always written next to exported movies too.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            TextEditor(text: $brief).font(.body).frame(minHeight: 100).border(Color.secondary.opacity(0.3))
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Design Captions") { store.addCaptions(brief: brief); dismiss() }.keyboardShortcut(.defaultAction)
             }
         }
         .padding(16)

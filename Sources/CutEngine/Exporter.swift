@@ -67,7 +67,8 @@ public enum CompositionBuilder {
         return out
     }
 
-    public static func build(_ project: Project) async throws -> Built {
+    /// `speech` (timeline spans where someone talks) lets music dip under the voices.
+    public static func build(_ project: Project, speech: [ClosedRange<Double>] = []) async throws -> Built {
         let comp = AVMutableComposition()
         func track(_ t: AVMediaType) throws -> AVMutableCompositionTrack {
             guard let x = comp.addMutableTrack(withMediaType: t, preferredTrackID: kCMPersistentTrackID_Invalid) else {
@@ -150,6 +151,25 @@ public enum CompositionBuilder {
                 oaParams.setVolume(o.volume, at: ct(start))
             }
         }
+        // Music and sound effects: tracks of their own (a new one where two overlap), levels automated.
+        var sTracks: [(track: AVMutableCompositionTrack, end: Double, params: AVMutableAudioMixInputParameters)] = []
+        for (s, start) in project.placedSounds.sorted(by: { $0.start < $1.start }) {
+            guard FileManager.default.fileExists(atPath: s.path) else { continue }
+            let av = AVURLAsset(url: URL(fileURLWithPath: s.path))
+            guard let srcA = try await av.loadTracks(withMediaType: .audio).first else { continue }
+            sources.append(av)
+            let fileLen = try await av.load(.duration).seconds
+            let len = min(s.duration, fileLen - s.srcIn, total - start)
+            guard len > 0.02 else { continue }
+            let lane: Int
+            if let i = sTracks.firstIndex(where: { $0.end <= start + 1e-6 }) { lane = i } else {
+                let t = try track(.audio)
+                sTracks.append((t, 0, AVMutableAudioMixInputParameters(track: t))); lane = sTracks.count - 1
+            }
+            try sTracks[lane].track.insertTimeRange(CMTimeRange(start: ct(s.srcIn), duration: ct(len)), of: srcA, at: ct(start))
+            sTracks[lane].end = start + len
+            Sound.automate(sTracks[lane].params, s, start: start, length: len, speech: speech)
+        }
         // Graphics: rendered with transparency, on top of everything; overlapping ones get tracks of their own.
         var gTracks: [(track: AVMutableCompositionTrack, end: Double)] = []
         for (g, start) in project.placedGraphics.sorted(by: { $0.start < $1.start }) {
@@ -196,7 +216,7 @@ public enum CompositionBuilder {
         vc.frameDuration = frameDuration
         vc.instructions = instructions
         let mix = AVMutableAudioMix()
-        mix.inputParameters = mixParams + [oaParams]
+        mix.inputParameters = mixParams + [oaParams] + sTracks.map(\.params)
         return Built(composition: comp, audioMix: mix, videoComposition: instructions.isEmpty ? nil : vc,
                      renderSize: renderSize, frameDuration: frameDuration, sources: sources)
     }
@@ -222,8 +242,12 @@ public enum Exporter {
     }
 
     /// Renders the timeline at the source's own resolution and frame rate.
-    public static func exportMovie(_ project: Project, to path: String, preset: Preset, progress: @escaping (Float) -> Void) async throws {
-        let built = try await CompositionBuilder.build(project)
+    /// Renders the edit. With `speech`, music ducks under the voices; then the file is brought to the
+    /// project's loudness target (if set). Returns a note on the loudness pass.
+    @discardableResult
+    public static func exportMovie(_ project: Project, to path: String, preset: Preset, speech: [ClosedRange<Double>] = [],
+                                   progress: @escaping (Float) -> Void) async throws -> String? {
+        let built = try await CompositionBuilder.build(project, speech: speech)
         let url = URL(fileURLWithPath: path)
         try? FileManager.default.removeItem(at: url)
         guard let session = AVAssetExportSession(asset: built.composition, presetName: preset.avPreset) else {
@@ -250,6 +274,8 @@ public enum Exporter {
         if session.status != .completed {
             throw EngineError.other("Export failed: \(session.error?.localizedDescription ?? "unknown error")")
         }
+        if let lufs = project.mix.loudness { return try Sound.normalize(path, lufs: lufs, truePeak: project.mix.truePeak) }
+        return nil
     }
 
     // MARK: - OpenTimelineIO

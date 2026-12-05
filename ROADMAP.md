@@ -195,10 +195,40 @@ made from scratch for each request, able to copy any creator's style. Rebuilt:
 - "Copy this creator's style" works from the designer's own knowledge and the brief; analysing a real reference
   video and matching it is Stage 8.
 
-### Stage 7 plan (next): sound and captions
-1. Music bed with ducking under speech; broadcast loudness (−14/−16 LUFS) on export.
-2. Sound effects placed by asking.
-3. Captions from the transcript (word-timed), styled from the brand, burnt in or exported as SRT.
+## Stage 7 done: sound and captions
+- **Music and sound effects** sit on a new A2 lane, pinned to a moment of the footage like B-roll, so they move with
+  the edit. Add them from Timeline → Add Music / Add Sound Effect at Playhead (⇧⌘M / ⇧⌘K), or by asking
+  ("put this song under the whole thing", "a ding when I say 100 percent"). Select one to set its level and how far
+  it dips; drag to move; ⌫ removes.
+- **Ducking:** music dips 14 dB whenever someone talks (from the transcript's word timings, gaps under 0.45 s
+  closed), with a 0.15 s attack and 0.5 s release, plus a 1 s fade in and a 2 s fade out. Preview and export match.
+- **Loudness:** exports are brought to −14 LUFS with peaks held at −1 dB (two-pass EBU R128). There's a toggle in
+  the Export menu; Ask can set another level ("make it −16 for Spotify").
+- **Captions:** every exported movie gets a matching .srt (≤32 characters per cue, broken at pauses and sentence
+  ends). Timeline → Add Captions… (⇧⌘C) gets the designer to make **styled captions** for the whole edit, word by
+  word, in any style you describe (MrBeast pop words, clean subtitles…). They're a graphic like any other, so you can
+  change them by asking.
+- **Graphics that go out of date:** if you re-cut under a graphic, it gets a yellow dot on the G lane and an
+  "Update to the Edit" button that re-times it to the words now there.
+- **Fix found by the new tests:** Whisper's word-end times often run past the cut that closes a shot. Captions,
+  music length, B-roll and graphics over words all used to fall back to a guess there (captions came out 1.4 s long
+  instead of the whole edit). They now end where the word's shot ends.
+- **Tested on real footage** (the 97 s cams edit): song + ringtone effect + −14 LUFS → measured −13.7 LUFS
+  integrated, −1.0 dB peak; 77-line SRT. 42 tests pass (5 new for sound and captions).
+
+### Stage 7 gaps (honest)
+- Ducking is checked by unit tests on the volume curve, not by measuring the music level in the real export
+  (the music and dialogue are mixed by then). Have a listen to s7.mov.
+- I couldn't look at the new A2 lane in the running app (screen access wasn't approved while you were away);
+  it builds and the logic is tested.
+- Styled captions are a ProRes 4444 render the length of the edit: about 9 MB per second, so ~900 MB for this edit.
+  Fine on the SSD, but long videos need a lighter format (Stage 8).
+- No beat-matching of cuts to the music yet, and no sound-effect library: you bring the files.
+
+### Stage 8 plan (next): copy a creator's style
+1. Analyse a reference video (pacing, cut rhythm, caption and graphic style, music energy) and turn it into a style brief.
+2. Apply that brief across pacing, graphics, captions and music.
+3. Lighter graphics renders for long edits; cuts on the beat.
 
 ### Biggest risks
 1. "High-end" is taste, not a feature: it needs tuning on real footage over weeks, after the build.
@@ -217,3 +247,4 @@ made from scratch for each request, able to copy any creator's style. Rebuilt:
 | Stage 5 | ~10 min | 10% (48→58%) | 1% (20→21%) |
 | Stage 6 (templates, rejected) | ~10 min | 8% (58→66%) | 1% (21→22%) |
 | Stage 6 redo (from scratch) | ~25 min build + 3 real designs (~2.5 min each) | 28% (66→94%) | 4% (22→26%) |
+| Stage 7 (sound and captions) | ~14 min | 9% (6→15%) | 1% (28→29%) |

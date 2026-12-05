@@ -65,11 +65,19 @@ struct BangOnEditorApp: App {
                 Button("New Graphic at Playhead…") { store.showNewGraphic = true }
                     .keyboardShortcut("g", modifiers: [.command]).disabled(store.project == nil)
                 Button("Remove Selected Graphic  (⌫)") { store.removeSelectedGraphic() }.disabled(store.selectedGraphicID == nil)
+                Divider()
+                Button("Add Music at Playhead…") { store.chooseSound(.music) }.keyboardShortcut("m", modifiers: [.command, .shift])
+                Button("Add Sound Effect at Playhead…") { store.chooseSound(.sfx) }.keyboardShortcut("k", modifiers: [.command, .shift])
+                Button("Add Captions…") { store.showCaptions = true }.keyboardShortcut("c", modifiers: [.command, .shift])
+                Button("Remove Selected Sound  (⌫)") { store.removeSelectedSound() }.disabled(store.selectedSoundID == nil)
             }
             CommandMenu("Export") {
                 Button("Movie — HEVC, full resolution…") { store.exportMovie(.hevcHigh) }.keyboardShortcut("e")
                 Button("Movie — ProRes 422 master…") { store.exportMovie(.proResMaster) }
                 Button("Timeline for Resolve / Premiere (OTIO)…") { store.exportTimeline() }
+                Divider()
+                Toggle("Bring Loudness to −14 LUFS (YouTube)", isOn: Binding(get: { store.project?.mix.loudness != nil },
+                                                                            set: { store.setLoudness($0 ? -14 : nil) }))
             }
         }
     }
@@ -96,6 +104,7 @@ struct ContentView: View {
                         }
                         .overlay { if store.project == nil { emptyState } }
                         .sheet(isPresented: $store.showNewGraphic) { NewGraphicSheet(store: store) }
+                .sheet(isPresented: $store.showCaptions) { CaptionsSheet(store: store) }
                     transport
                 }
                 .frame(minWidth: 640)

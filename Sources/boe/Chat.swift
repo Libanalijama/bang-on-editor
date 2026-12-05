@@ -36,6 +36,13 @@ func runChat(_ args: [String]) {
         sema.wait()
         if let m = got, !project.media.contains(where: { $0.id == m.id }) { project.media.append(m); project.broll.insert(m.id) }
     }
+    if let snd = opt("--add-sound") {
+        // Brings in a music or sound-effect file for Ask to place.
+        let path = URL(fileURLWithPath: snd).standardizedFileURL.path
+        if let d = Sound.probeDuration(path), !project.soundFiles.contains(where: { $0.path == path }) {
+            project.soundFiles.append(SoundFile(path: path, duration: d))
+        }
+    }
     var history = EditAgent.loadHistory(projectDir: dir)
     let ctx = EditAgent.Context(project: project, analyses: analyses, playhead: playhead, selection: selection,
                                 selectedClipID: clipID, history: history)
@@ -124,9 +131,10 @@ func runChat(_ args: [String]) {
         let proj = project
         Task {
             do {
-                try await Exporter.exportMovie(proj, to: out, preset: .h264High) { _ in }
+                let note = try await Exporter.exportMovie(proj, to: out, preset: .h264High, speech: Sound.speech(proj, analyses)) { _ in }
                 try Exporter.writeOTIO(proj, to: (out as NSString).deletingPathExtension + ".otio")
-                print("EXPORTED \(out)")
+                try Captions.srt(Captions.cues(proj, analyses)).write(toFile: (out as NSString).deletingPathExtension + ".srt", atomically: true, encoding: .utf8)
+                print("EXPORTED \(out) (+ .otio, .srt)\(note.map { " — " + $0 } ?? "")")
             } catch { print("EXPORT FAILED \(error.localizedDescription)") }
             sema.signal()
         }

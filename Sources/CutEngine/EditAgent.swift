@@ -83,9 +83,15 @@ public enum EditAgent {
         public var font: String?
         public var colors: [String]?
         public var style: String?
+        // music / sfx / sound_level / loudness
+        public var db: Double?
+        public var duck: Double?
+        public var lufs: Double?
         public init(op: String, from: Int? = nil, to: Int? = nil, id: String? = nil, pacing: String? = nil, index: Int? = nil,
                     note: String? = nil, take: Int? = nil, clip: Int? = nil, order: [Int]? = nil, angle: Int? = nil,
-                    seconds: Double? = nil, start: Double? = nil) {
+                    seconds: Double? = nil, start: Double? = nil, brief: String? = nil, label: String? = nil,
+                    db: Double? = nil, duck: Double? = nil, lufs: Double? = nil) {
+            self.brief = brief; self.label = label; self.db = db; self.duck = duck; self.lufs = lufs
             self.op = op; self.from = from; self.to = to; self.id = id; self.pacing = pacing; self.index = index; self.note = note
             self.take = take; self.clip = clip; self.order = order; self.angle = angle
             self.seconds = seconds; self.start = start
@@ -260,6 +266,16 @@ public enum EditAgent {
             timeline.append(line)
         }
         if !p.brand.isEmpty { timeline.append("House style for graphics: \(p.brand.summary)") }
+        if !p.soundFiles.isEmpty {
+            timeline.append("SOUND FILES (music / effects to use): " + p.soundFiles.enumerated().map {
+                "\($0.offset + 1). \($0.element.name) (\(String(format: "%.1fs", $0.element.duration)))" }.joined(separator: "; "))
+        }
+        let placedS = Dictionary(uniqueKeysWithValues: p.placedSounds.map { ($0.sound.id, $0.start) })
+        for (k, s) in p.sounds.enumerated() {
+            let at = wordAt(s.anchorAsset, s.anchorSource).map { "word \($0)" } ?? "?"
+            timeline.append("s\(k + 1): \(s.kind.rawValue) \(s.name) at \(at)\(placedS[s.id] == nil ? " (its moment is cut)" : ""), \(String(format: "%.1fs, %+.0f dB, dips %.0f dB under speech", s.duration, s.gainDb, s.duckDb))")
+        }
+        timeline.append("Export loudness: " + (p.mix.loudness.map { String(format: "%.0f LUFS", $0) } ?? "off"))
 
         var here = "Playhead: \(formatTime(c.playhead, fps: fps)) on the edit"
         if let loc = p.locate(c.playhead), let a = an[p.clips[loc.index].assetId] {
@@ -346,6 +362,15 @@ public enum EditAgent {
         graphic ("bigger", "make it yellow", "slower in", "say X instead"); seconds only to change its length.
         - {"op":"move_graphic","id":"g2","index":N}: move a graphic to start at word N. {"op":"remove_graphic","id":"g2"}
         - {"op":"brand","font":"…","colors":["#RRGGBB",…],"style":"house style notes"}: the house look every new graphic starts from.
+        - {"op":"captions","brief":"the caption style","from":A,"to":B}: designed captions for words A..B (leave out \
+        from/to for the whole edit). Same designer as graphics, so any style: MrBeast/Hormozi word-by-word pop, \
+        karaoke highlight, Nico-style, clean subtitles. Describe font feel, colours, size, position, how words appear.
+        - {"op":"music","clip":N,"from":A,"to":B,"db":D}: lay sound file N as music from word A to word B (leave \
+        out from/to for the whole edit). It dips under speech by itself. db = its level between lines (default -6).
+        - {"op":"sfx","clip":N,"index":W,"db":D}: sound file N as a sound effect starting at word W (default -3 dB).
+        - {"op":"sound_level","id":"s2","db":D,"duck":X}: change a sound's level and/or how far it dips under speech.
+        - {"op":"remove_sound","id":"s2"}
+        - {"op":"loudness","lufs":-14}: loudness of the export (-14 YouTube/social, -16 podcasts, -23 broadcast; 0 = off).
 
         HOW TO DECIDE:
         - The project state above (footage, cuts, TIMELINE EXTRAS) is the truth. If the conversation mentions a \
@@ -393,6 +418,10 @@ public enum EditAgent {
             case "remove_broll", "remove_marker": return "\(o.op) \(o.id ?? "?")"
             case "dissolve", "audio_lead": return "\(o.op) \(o.seconds ?? 0)s at \(o.index ?? -1)"
             case "marker": return "marker at \(o.index ?? -1)"
+            case "music", "sfx": return "\(o.op) file \(o.clip ?? -1)"
+            case "captions": return "captions"
+            case "remove_sound", "sound_level": return "\(o.op) \(o.id ?? "?")"
+            case "loudness": return "loudness \(o.lufs ?? 0)"
             case "graphic": return "graphic “\(o.label ?? o.brief?.prefix(40).description ?? "")”"
             case "revise_graphic", "move_graphic", "remove_graphic": return "\(o.op) \(o.id ?? "?")"
             default: return o.op
@@ -537,7 +566,7 @@ public enum EditAgent {
                 guard !p.storyOrder.contains(where: { $0.id == m.id }) else { rejected.append("broll: clip \(k) is in the story, not B-roll"); continue }
                 let first = sw.entries[r.lowerBound], last = sw.entries[r.upperBound]
                 guard let t0 = p.timelineTime(asset: first.assetId, source: first.word.start),
-                      let t1 = p.timelineTime(asset: last.assetId, source: max(first.word.start, last.word.end - 0.01)) else {
+                      let t1 = p.wordEnd(asset: last.assetId, start: last.word.start, end: last.word.end) else {
                     rejected.append("broll over \(r.lowerBound)–\(r.upperBound): those words are cut"); continue
                 }
                 p.broll.insert(m.id)
@@ -582,7 +611,7 @@ public enum EditAgent {
                     rejected.append("graphic at word \(r.lowerBound): that moment is cut"); continue
                 }
                 var len = o.seconds ?? 4
-                if o.seconds == nil, r.count > 1, let t1 = p.timelineTime(asset: last.assetId, source: max(first.word.start, last.word.end - 0.01)) {
+                if o.seconds == nil, r.count > 1, let t1 = p.wordEnd(asset: last.assetId, start: last.word.start, end: last.word.end) {
                     len = max(1.5, t1 - t0 + 0.4)
                 }
                 len = max(0.5, min(60, len, p.duration - t0))
@@ -619,6 +648,60 @@ public enum EditAgent {
                 p.graphics[k - 1].status = .queued
                 if !jobs.contains(g.id) { jobs.append(g.id) }
                 applied.append("Changing g\(k) “\(g.label)”: \(change.prefix(80))")
+            case "captions":
+                let r = range(o) ?? (n > 0 ? 0...(n - 1) : nil)
+                guard let r else { rejected.append("captions: no words"); continue }
+                // First and last words that are in the edit.
+                let inEdit = r.filter { p.timelineTime(asset: sw.entries[$0].assetId, source: sw.entries[$0].word.start) != nil }
+                guard let fi = inEdit.first, let li = inEdit.last else { rejected.append("captions: those words are all cut"); continue }
+                let first = sw.entries[fi], last = sw.entries[li]
+                let t0 = p.timelineTime(asset: first.assetId, source: first.word.start)!
+                let t1 = p.wordEnd(asset: last.assetId, start: last.word.start, end: last.word.end) ?? t0 + 1
+                var g = Graphic(label: "Captions", brief: o.brief ?? "Clean, readable captions in the house style.",
+                                anchorAsset: first.assetId, anchorSource: first.word.start, duration: min(p.duration - t0, t1 - t0 + 0.4))
+                g.captions = true
+                p.graphics.append(g)
+                jobs.append(g.id)
+                mark(first.assetId, first.word.start)
+                applied.append(String(format: "Designing captions g%d for words %d–%d (%.1fs)", p.graphics.count, fi, li, g.duration))
+            case "music", "sfx":
+                guard let k = o.clip, k >= 1, k <= p.soundFiles.count else { rejected.append("\(o.op): needs a sound file number"); continue }
+                let f = p.soundFiles[k - 1]
+                let kind: SoundClip.Kind = o.op == "music" ? .music : .sfx
+                let r = range(o) ?? o.index.flatMap { i in i >= 0 && i < n ? i...i : nil } ?? (kind == .music && n > 0 ? 0...(n - 1) : nil)
+                guard let r, let wi = r.first(where: { p.timelineTime(asset: sw.entries[$0].assetId, source: sw.entries[$0].word.start) != nil }) else {
+                    rejected.append("\(o.op): needs a place in the edit"); continue
+                }
+                let first = sw.entries[wi], last = sw.entries[r.upperBound]
+                let t0 = p.timelineTime(asset: first.assetId, source: first.word.start)!
+                // Music starts a beat before its first word; it runs to the last word (or the end of the edit).
+                let lead = kind == .music && wi > 0 ? 0.5 : 0
+                var anchor = (first.assetId, first.word.start)
+                if lead > 0, let loc = p.locate(max(0, t0 - lead)) { anchor = (p.clips[loc.index].assetId, loc.source) }
+                let start = p.timelineTime(asset: anchor.0, source: anchor.1) ?? t0
+                var len = f.duration
+                if kind == .music {
+                    let endT = r.upperBound >= n - 1 ? p.duration : (p.wordEnd(asset: last.assetId, start: last.word.start, end: last.word.end) ?? p.duration) + 1.5
+                    len = min(f.duration, max(1, endT - start))
+                }
+                var s = SoundClip(kind: kind, path: f.path, duration: min(len, p.duration - start), anchorAsset: anchor.0, anchorSource: anchor.1)
+                if let d = o.db { s.gainDb = max(-40, min(12, d)) }
+                if let d = o.duck { s.duckDb = max(0, min(40, d)) }
+                p.sounds.append(s)
+                mark(first.assetId, first.word.start)
+                applied.append(String(format: "%@ %@ from word %d (%.1fs%@)", kind == .music ? "Music" : "Sound effect", f.name, wi, s.duration,
+                                      kind == .music && f.duration < p.duration - start - 0.5 ? ", the song is shorter than the edit" : ""))
+            case "sound_level", "remove_sound":
+                guard let id = o.id, let k = Int(id.dropFirst()), k >= 1, k <= p.sounds.count else { rejected.append("\(o.op) \(o.id ?? "?"): no such sound"); continue }
+                mark(p.sounds[k - 1].anchorAsset, p.sounds[k - 1].anchorSource)
+                if o.op == "remove_sound" { applied.append("Removed s\(k) \(p.sounds[k - 1].name)"); p.sounds.remove(at: k - 1); continue }
+                if let d = o.db { p.sounds[k - 1].gainDb = max(-40, min(12, d)) }
+                if let d = o.duck { p.sounds[k - 1].duckDb = max(0, min(40, d)) }
+                applied.append(String(format: "s%d %@: %+.0f dB, dips %.0f dB under speech", k, p.sounds[k - 1].name, p.sounds[k - 1].gainDb, p.sounds[k - 1].duckDb))
+            case "loudness":
+                let v = o.lufs ?? -14
+                p.mix.loudness = v == 0 ? nil : max(-31, min(-8, v))
+                applied.append(p.mix.loudness.map { String(format: "Export loudness %.0f LUFS", $0) } ?? "Export loudness pass off")
             case "brand":
                 if let f = o.font { p.brand.font = f }
                 if let c = o.colors { p.brand.colors = c }

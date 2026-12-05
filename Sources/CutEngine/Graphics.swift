@@ -28,6 +28,11 @@ public struct Graphic: Codable, Equatable, Identifiable {
     public var status: Status = .queued
     /// The designer's note on the last version, or what went wrong.
     public var message: String?
+    /// Captions: the designer gets every word with its timing and shows them all, in the style briefed.
+    public var captions = false
+    /// The words (and their timing) the current version was designed to. When the edit changes them,
+    /// the graphic is out of date and can be updated.
+    public var speechKey: String?
 
     public init(id: String = "g" + UUID().uuidString.prefix(8).lowercased(), label: String, brief: String,
                 anchorAsset: String, anchorSource: Double, duration: Double) {
@@ -130,6 +135,11 @@ public enum GraphicStudio {
                                  "-frames:v", "1", "-q:v", "3", dir + "/reference/frame-\(i + 1).jpg"], timeout: 60)
         }
         let speech = spoken(project, analyses, from: start, duration: dur)
+        let words = wordTimes(project, analyses, from: start, duration: dur)
+        if let d = try? JSONSerialization.data(withJSONObject: words.map { ["start": ($0.0 * 1000).rounded() / 1000, "end": ($0.1 * 1000).rounded() / 1000, "word": $0.2] },
+                                               options: [.prettyPrinted]) {
+            try d.write(to: URL(fileURLWithPath: dir + "/reference/words.json"))
+        }
         try brief(g, project: project, size: size, duration: dur, speech: speech).write(toFile: dir + "/brief.md", atomically: true, encoding: .utf8)
         try reviewScript(size: size, duration: dur).write(toFile: dir + "/review.sh", atomically: true, encoding: .utf8)
 
@@ -172,6 +182,7 @@ public enum GraphicStudio {
         g.duration = dur
         g.status = .ready
         g.message = note + (check.status == 0 ? "" : " (HyperFrames check still has warnings)")
+        g.speechKey = speechKey(project, analyses, from: start, duration: dur)
         return g
     }
 
@@ -258,6 +269,18 @@ public enum GraphicStudio {
             s += "\n## Changes already made, in order\n" + g.revisions.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n") + "\n"
         }
         if let p = g.pending { s += "\n## The change asked for now\n\(p)\n" }
+        if g.captions {
+            s += """
+
+            ## These are CAPTIONS
+            Show every spoken word, in time with the speech, for the whole length, in the style above. Every word with \
+            its exact start and end (seconds from the start) is in reference/words.json — build the caption groups from \
+            that file's data (2–4 words or one short line per group, never more than two lines), each group on screen \
+            from its first word's start to its last word's end; highlight the word being said if the style calls for it. \
+            Keep them in title-safe, clear of faces, and readable on a phone. Spell words as written there.
+
+            """
+        }
         s += """
 
         ## What is said underneath (seconds from the start of this graphic)
@@ -272,6 +295,30 @@ public enum GraphicStudio {
         \(p.brand.logo.map { "The logo is in assets/\(($0 as NSString).lastPathComponent)." } ?? "")
         """
         return s
+    }
+
+    /// Every word under the graphic: (start, end, text) in seconds from the graphic's start.
+    static func wordTimes(_ p: Project, _ an: [String: MediaAnalysis], from start: Double, duration: Double) -> [(Double, Double, String)] {
+        StoryWords(p, an).entries.compactMap { e in
+            guard let t = p.timelineTime(asset: e.assetId, source: e.word.start) else { return nil }
+            let end = p.wordEnd(asset: e.assetId, start: e.word.start, end: e.word.end) ?? t + 0.2
+            let rel = t - start
+            guard rel >= -0.05, rel < duration else { return nil }
+            return (max(0, rel), min(duration, end - start), e.word.text)
+        }.sorted { $0.0 < $1.0 }
+    }
+
+    /// A fingerprint of the words under a graphic and their timing (to 1/20 s).
+    public static func speechKey(_ p: Project, _ an: [String: MediaAnalysis], from start: Double, duration: Double) -> String {
+        wordTimes(p, an, from: start, duration: duration).map { String(format: "%.0f:%@", $0.0 * 20, $0.2) }.joined(separator: " ")
+    }
+
+    /// Graphics whose words have changed since they were designed (the edit moved under them).
+    public static func stale(_ p: Project, _ an: [String: MediaAnalysis]) -> Set<String> {
+        Set(p.placedGraphics.compactMap { g, start in
+            guard g.status == .ready, let key = g.speechKey else { return nil }
+            return speechKey(p, an, from: start, duration: g.duration) == key ? nil : g.id
+        })
     }
 
     /// The words under the graphic with their times from its start, a line per phrase.

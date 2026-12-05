@@ -19,6 +19,10 @@ final class EditorStore: ObservableObject {
     @Published var selectedOverlayID: String?
     @Published var selectedGraphicID: String?
     @Published var showNewGraphic = false
+    @Published var showCaptions = false
+    @Published var selectedSoundID: String?
+    /// Graphics whose words changed under them since they were designed.
+    @Published var staleGraphics: Set<String> = []
     @Published var selectedWords: ClosedRange<Int>?
     @Published var zoom: Double = 40          // timeline pixels per second
     @Published var exportProgress: Float?
@@ -249,7 +253,8 @@ final class EditorStore: ObservableObject {
             if let img = try? await gen.image(at: CMTime(seconds: currentTime, preferredTimescale: 60000)).image { holdFrame = img }
         }
         do {
-            let b = try await CompositionBuilder.build(p)
+            staleGraphics = GraphicStudio.stale(p, analyses)
+            let b = try await CompositionBuilder.build(p, speech: Sound.speech(p, analyses))
             built = b
             let item = AVPlayerItem(asset: b.composition)
             item.audioMix = b.audioMix
@@ -473,7 +478,7 @@ final class EditorStore: ObservableObject {
         guard !text.isEmpty else { return }
         graphicsChange("Changing “\(g.label)”…", rebuild: false) { p in
             guard let i = p.graphics.firstIndex(where: { $0.id == g.id }) else { return }
-            if let s = seconds { p.graphics[i].duration = max(0.5, min(60, s)) }
+            if let s = seconds { p.graphics[i].duration = max(0.5, p.graphics[i].captions ? s : min(60, s)) }
             p.graphics[i].pending = [p.graphics[i].pending, text].compactMap { $0 }.joined(separator: " Also: ")
             p.graphics[i].status = .queued
         }
@@ -513,6 +518,82 @@ final class EditorStore: ObservableObject {
         graphicsChange("Removed graphic. ⌘Z to undo.") { $0.graphics.removeAll { $0.id == id } }
     }
 
+    /// Re-times a graphic to the words now under it (after the edit changed).
+    func updateGraphicToEdit(_ id: String) {
+        guard project?.graphics.contains(where: { $0.id == id }) == true else { return }
+        selectedGraphicID = id
+        reviseSelectedGraphic("The edit changed underneath this graphic: the words and their timings in brief.md and reference/words.json are new. Re-time everything to match them exactly; keep the look.")
+    }
+
+    /// Designed captions for the whole edit (word-level, in the editor's chosen style).
+    func addCaptions(brief: String) {
+        guard let p = project else { return }
+        let sw = StoryWords(p, analyses)
+        let placed = sw.entries.compactMap { e in p.timelineTime(asset: e.assetId, source: e.word.start).map { (e, $0) } }
+        guard let (first, t0) = placed.min(by: { $0.1 < $1.1 }), let (last, _) = placed.max(by: { $0.1 < $1.1 }) else {
+            status = "There are no words in the edit to caption."; return
+        }
+        let t1 = p.wordEnd(asset: last.assetId, start: last.word.start, end: last.word.end) ?? p.duration
+        let text = brief.trimmingCharacters(in: .whitespacesAndNewlines)
+        var g = Graphic(label: "Captions", brief: text.isEmpty ? "Clean, readable captions in the house style." : text,
+                        anchorAsset: first.assetId, anchorSource: first.word.start, duration: min(p.duration - t0, t1 - t0 + 0.4))
+        g.captions = true
+        graphicsChange("Designing captions for the whole edit. They appear on the G lane when ready.", rebuild: false) { $0.graphics.append(g) }
+        selectedGraphicID = g.id; selectedOverlayID = nil; selectedClipID = nil; selectedSoundID = nil
+        runGraphicJobs([g.id])
+    }
+
+    // MARK: - Sound (music and effects, pinned to the story like B-roll)
+
+    var selectedSound: SoundClip? { project?.sounds.first { $0.id == selectedSoundID } }
+
+    /// Picks a music track or sound effect and lays it at the playhead.
+    func chooseSound(_ kind: SoundClip.Kind) {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.audio, .movie]
+        panel.message = kind == .music ? "Choose a music track" : "Choose a sound effect"
+        guard panel.runModal() == .OK, let url = panel.url, let p = project, let loc = p.locate(currentTime) else { return }
+        guard let len = Sound.probeDuration(url.path), len > 0 else { errorMessage = "Couldn't read \(url.lastPathComponent)"; return }
+        let c = p.clips[loc.index]
+        // Music runs to the end of the edit (or the song); an effect plays whole.
+        let room = p.duration - currentTime
+        let s = SoundClip(kind: kind, path: url.path, duration: min(len, room), anchorAsset: c.assetId, anchorSource: loc.source)
+        let note = kind == .music && len < room - 0.5 ? String(format: " The song is %.0fs shorter than the rest of the edit.", room - len) : ""
+        graphicsChange("Added \(kind == .music ? "music" : "sound effect") “\(s.name)”.\(note) ⌘Z to undo.") { p in
+            if !p.soundFiles.contains(where: { $0.path == url.path }) { p.soundFiles.append(SoundFile(path: url.path, duration: len)) }
+            p.sounds.append(s)
+        }
+        selectedSoundID = s.id; selectedGraphicID = nil; selectedOverlayID = nil; selectedClipID = nil
+    }
+
+    func moveSound(_ id: String, to t: Double) {
+        guard let p = project, let loc = p.locate(max(0, min(p.duration - 0.05, t))) else { return }
+        let c = p.clips[loc.index]
+        graphicsChange("Moved sound. ⌘Z to undo.") { p in
+            if let i = p.sounds.firstIndex(where: { $0.id == id }) { p.sounds[i].anchorAsset = c.assetId; p.sounds[i].anchorSource = loc.source }
+        }
+    }
+
+    func setSoundLevel(_ id: String, gain: Double? = nil, duck: Double? = nil) {
+        graphicsChange(nil) { p in
+            guard let i = p.sounds.firstIndex(where: { $0.id == id }) else { return }
+            if let gain { p.sounds[i].gainDb = max(-40, min(12, gain)) }
+            if let duck { p.sounds[i].duckDb = max(0, min(40, duck)) }
+        }
+    }
+
+    func removeSelectedSound() {
+        guard let id = selectedSoundID else { return }
+        selectedSoundID = nil
+        graphicsChange("Removed sound. ⌘Z to undo.") { $0.sounds.removeAll { $0.id == id } }
+    }
+
+    func setLoudness(_ lufs: Double?) {
+        graphicsChange(lufs.map { String(format: "Exports will be brought to %.0f LUFS.", $0) } ?? "Exports keep their own loudness.", rebuild: false) {
+            $0.mix.loudness = lufs
+        }
+    }
+
     func revealGraphicFiles() {
         guard let g = selectedGraphic, let dir = projectDir else { return }
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: GraphicStudio.folder(dir, g.id) + "/index.html")])
@@ -538,6 +619,7 @@ final class EditorStore: ObservableObject {
                     result.status = .failed
                     result.message = error.localizedDescription
                 }
+                let done = result
                 await MainActor.run {
                     guard let self else { return }
                     self.graphicSteps[id] = nil
@@ -545,19 +627,20 @@ final class EditorStore: ObservableObject {
                     self.graphicsChange(nil, undoStep: false) { p in
                         guard let i = p.graphics.firstIndex(where: { $0.id == id }) else { return }
                         let laterChange = p.graphics[i].pending != nil && p.graphics[i].pending != g.pending
-                        p.graphics[i].status = result.status
-                        p.graphics[i].message = result.message
-                        if result.status == .ready {
-                            p.graphics[i].version = result.version; p.graphics[i].movie = result.movie
-                            p.graphics[i].revisions = result.revisions; p.graphics[i].duration = result.duration
+                        p.graphics[i].status = done.status
+                        p.graphics[i].message = done.message
+                        if done.status == .ready {
+                            p.graphics[i].version = done.version; p.graphics[i].movie = done.movie
+                            p.graphics[i].revisions = done.revisions; p.graphics[i].duration = done.duration
+                            p.graphics[i].speechKey = done.speechKey
                             p.graphics[i].pending = laterChange ? p.graphics[i].pending : nil
                         }
                         if laterChange { p.graphics[i].status = .queued }
                     }
                     let mins = Int(Date().timeIntervalSince(started) / 60), secs = Int(Date().timeIntervalSince(started)) % 60
-                    self.status = result.status == .ready
-                        ? "Graphic “\(result.label)” is ready (\(mins)m \(secs)s)."
-                        : "Graphic “\(result.label)” failed: \(result.message ?? "unknown error")"
+                    self.status = done.status == .ready
+                        ? "Graphic “\(done.label)” is ready (\(mins)m \(secs)s)."
+                        : "Graphic “\(done.label)” failed: \(done.message ?? "unknown error")"
                     if let g2 = self.project?.graphics.first(where: { $0.id == id }), g2.status == .queued { self.runGraphicJobs([id]) }
                 }
             }
@@ -911,10 +994,15 @@ final class EditorStore: ObservableObject {
         let started = Date()
         Task {
             do {
-                try await Exporter.exportMovie(p, to: url.path, preset: preset) { f in
+                let an = self.analyses
+                let note = try await Exporter.exportMovie(p, to: url.path, preset: preset, speech: Sound.speech(p, an)) { f in
                     Task { @MainActor in self.exportProgress = f }
                 }
-                status = String(format: "Exported %@ in %.0fs", url.lastPathComponent, Date().timeIntervalSince(started))
+                // A captions file beside the movie, for YouTube or any player.
+                let srt = url.deletingPathExtension().appendingPathExtension("srt")
+                try? Captions.srt(Captions.cues(p, an)).write(to: srt, atomically: true, encoding: .utf8)
+                status = String(format: "Exported %@ (+ captions .srt) in %.0fs", url.lastPathComponent, Date().timeIntervalSince(started))
+                    + (note.map { " — " + $0 } ?? "")
                 NSWorkspace.shared.activateFileViewerSelecting([url])
             } catch { errorMessage = error.localizedDescription; status = "Export failed" }
             exportProgress = nil
@@ -988,7 +1076,8 @@ final class EditorStore: ObservableObject {
             case 126: jumpToEdit(-1); return nil                                // ↑
             case 125: jumpToEdit(1); return nil                                 // ↓
             case 51, 117:                                                       // delete
-                if selectedGraphicID != nil { removeSelectedGraphic() }
+                if selectedSoundID != nil { removeSelectedSound() }
+                else if selectedGraphicID != nil { removeSelectedGraphic() }
                 else if selectedOverlayID != nil { removeSelectedOverlay() }
                 else if selectedWords != nil { removeSelectedWords() } else { deleteSelectedClip() }
                 return nil
