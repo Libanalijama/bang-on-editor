@@ -43,6 +43,20 @@ func runChat(_ args: [String]) {
             project.soundFiles.append(SoundFile(path: path, duration: d))
         }
     }
+    if let refPath = opt("--reference") {
+        // Measures a reference video and matches the edit to it.
+        let path = URL(fileURLWithPath: refPath).standardizedFileURL.path
+        let secs = opt("--reference-seconds").flatMap(Double.init) ?? 360
+        let t = Date()
+        do {
+            let ref = try StyleAnalyzer.analyze(path: path, workDir: dir + "/reference-style", seconds: secs) { print("…", $0) }
+            print(String(format: "REFERENCE %@ (%.0fs read in %.0fs): %@", ref.name, ref.analysedSeconds, Date().timeIntervalSince(t), ref.measured))
+            print("LOOK", ref.summary)
+            print("CAPTIONS", ref.captions); print("GRAPHICS", ref.graphics); print("COLOR", ref.color); print("MUSIC", ref.music)
+            for n in StyleMatch.apply(ref, to: &project, analyses) { print("MATCH  ", n) }
+            try enc.encode(project).write(to: URL(fileURLWithPath: path))
+        } catch { print("REFERENCE FAILED", error.localizedDescription) }
+    }
     var history = EditAgent.loadHistory(projectDir: dir)
     let ctx = EditAgent.Context(project: project, analyses: analyses, playhead: playhead, selection: selection,
                                 selectedClipID: clipID, history: history)
@@ -102,27 +116,47 @@ func runChat(_ args: [String]) {
     history.append(turn)
     if opt("--ops") == nil { EditAgent.saveHistory(history, projectDir: dir) }
     if !jobs.isEmpty { try? enc.encode(project).write(to: URL(fileURLWithPath: path)) }
-    for id in jobs {
-        // Graphics are designed one after another; each takes minutes (design agent, review, render).
-        guard let g = project.graphics.first(where: { $0.id == id }) else { continue }
-        let t = Date(), sema = DispatchSemaphore(value: 0)
-        var result: Graphic = g
-        let snapshot = project
+    if project.punches.contains(where: { $0.zoom > 1.001 && $0.cx == 0.5 && $0.cy == 0.4 }) {
+        // Aim zooms at the speaker (faces measured once per clip and cached).
+        var faces: [String: FaceActivity.Track] = [:]
+        let analyzer = Analyzer(projectDir: dir)
+        for id in Set(project.clips.map(\.videoAsset)) { if let m = project.asset(id) { faces[id] = try? analyzer.faces(m) } }
+        Punches.aim(&project, faces: faces)
+        print("AIMED  \(project.punches.filter { $0.cx != 0.5 || $0.cy != 0.4 }.count) zooms at the speaker")
+        try? enc.encode(project).write(to: URL(fileURLWithPath: path))
+    }
+    if !jobs.isEmpty {
+        // Graphics are designed in parallel (three at a time); each takes minutes (design agent, review, render).
+        let sema = DispatchSemaphore(value: 0)
+        let snapshot = project, t = Date()
+        var results: [Graphic] = []
         Task {
-            do {
-                result = try await GraphicStudio.design(g, project: snapshot, analyses: analyses, projectDir: dir) { step in
-                    print(String(format: "  [%3.0fs] %@: %@", Date().timeIntervalSince(t), g.label, step)); fflush(stdout)
+            results = await withTaskGroup(of: Graphic.self) { group in
+                for id in jobs {
+                    guard let g = snapshot.graphics.first(where: { $0.id == id }) else { continue }
+                    group.addTask {
+                        var r = g
+                        do {
+                            r = try await GraphicStudio.design(g, project: snapshot, analyses: analyses, projectDir: dir) { step in
+                                print(String(format: "  [%3.0fs] %@: %@", Date().timeIntervalSince(t), g.label, step)); fflush(stdout)
+                            }
+                        } catch { r.status = .failed; r.message = error.localizedDescription }
+                        return r
+                    }
                 }
-            } catch {
-                result.status = .failed
-                result.message = error.localizedDescription
+                var out: [Graphic] = []
+                for await r in group { out.append(r) }
+                return out
             }
             sema.signal()
         }
         sema.wait()
-        if let i = project.graphics.firstIndex(where: { $0.id == id }) { project.graphics[i] = result }
-        print(String(format: "GRAPHIC %@ %@ in %.0fs: %@", result.label, result.status.rawValue, Date().timeIntervalSince(t), result.message ?? ""))
-        if let m = result.movie { print("        \(m)") }
+        for result in results {
+            if let i = project.graphics.firstIndex(where: { $0.id == result.id }) { project.graphics[i] = result }
+            print(String(format: "GRAPHIC %@ %@: %@", result.label, result.status.rawValue, result.message ?? ""))
+            if let m = result.movie { print("        \(m)") }
+        }
+        print(String(format: "GRAPHICS done in %.0fs", Date().timeIntervalSince(t)))
         try? enc.encode(project).write(to: URL(fileURLWithPath: path))
     }
     if let out = opt("--export") {

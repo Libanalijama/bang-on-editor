@@ -189,8 +189,18 @@ public struct MulticamGroup: Codable, Equatable, Identifiable {
     public func number(_ id: String) -> Int? { angles.firstIndex { $0.assetId == id }.map { $0 + 1 } }
 }
 
+/// How much air the cut leaves: the pause length that gets cut down, and the room kept either side.
+public struct Feel: Codable, Equatable {
+    public var maxPause: Double
+    public var tail: Double
+    public var lead: Double
+    public init(maxPause: Double, tail: Double, lead: Double) { self.maxPause = maxPause; self.tail = tail; self.lead = lead }
+}
+
 public enum Pacing: String, Codable, CaseIterable {
     case natural, tight, punchy
+
+    public var feel: Feel { Feel(maxPause: maxPause, tail: tail, lead: lead) }
 
     public var label: String {
         switch self {
@@ -278,6 +288,12 @@ public struct Project: Codable {
     public var soundFiles: [SoundFile] = []
     public var sounds: [SoundClip] = []
     public var mix = MixSettings()
+    /// Stage 8: a reference video's measured style, pauses matched to it, and punch-in zooms.
+    public var reference: ReferenceStyle?
+    public var feelOverride: Feel?
+    public var punches: [Punch] = []
+    /// Stage 9: the edit plays from light proxies of big footage (export always uses the originals).
+    public var proxies: [String: String] = [:]
 
     public init(name: String, media: [MediaAsset], clips: [Clip], removed: [RemovedRange], pacing: Pacing) {
         self.name = name; self.media = media; self.clips = clips; self.removed = removed; self.pacing = pacing
@@ -285,7 +301,7 @@ public struct Project: Codable {
 
     enum CodingKeys: String, CodingKey {
         case version, name, media, clips, removed, pacing, notes, createdAt, updatedAt
-        case manualRemovals, restored, splits, findings, aiProvider, aiError, order, takeGroups, excluded, multicam, overlays, broll, cutStyles, markers, graphics, brand, soundFiles, sounds, mix
+        case manualRemovals, restored, splits, findings, aiProvider, aiError, order, takeGroups, excluded, multicam, overlays, broll, cutStyles, markers, graphics, brand, soundFiles, sounds, mix, reference, feelOverride, punches, proxies
         // Stage 1–2 files (one clip): read and converted, never written.
         case restoredSpans, splitPoints
     }
@@ -321,6 +337,10 @@ public struct Project: Codable {
         soundFiles = try c.decodeIfPresent([SoundFile].self, forKey: .soundFiles) ?? []
         sounds = try c.decodeIfPresent([SoundClip].self, forKey: .sounds) ?? []
         mix = try c.decodeIfPresent(MixSettings.self, forKey: .mix) ?? MixSettings()
+        reference = try? c.decodeIfPresent(ReferenceStyle.self, forKey: .reference)
+        feelOverride = try c.decodeIfPresent(Feel.self, forKey: .feelOverride)
+        punches = try c.decodeIfPresent([Punch].self, forKey: .punches) ?? []
+        proxies = try c.decodeIfPresent([String: String].self, forKey: .proxies) ?? [:]
         if let first = media.first?.id {
             if let old = try c.decodeIfPresent([TimeSpan].self, forKey: .restoredSpans), !old.isEmpty { restored[first, default: []] += old }
             if let old = try c.decodeIfPresent([Double].self, forKey: .splitPoints), !old.isEmpty { splits[first, default: []] += old }
@@ -342,6 +362,8 @@ public struct Project: Codable {
         try c.encode(cutStyles, forKey: .cutStyles); try c.encode(markers, forKey: .markers)
         try c.encode(graphics, forKey: .graphics); try c.encode(brand, forKey: .brand)
         try c.encode(soundFiles, forKey: .soundFiles); try c.encode(sounds, forKey: .sounds); try c.encode(mix, forKey: .mix)
+        try c.encodeIfPresent(reference, forKey: .reference); try c.encodeIfPresent(feelOverride, forKey: .feelOverride)
+        try c.encode(punches, forKey: .punches); try c.encode(proxies, forKey: .proxies)
     }
 
     /// Clips in story order (excluded ones and the extra angles of multicam groups left out).

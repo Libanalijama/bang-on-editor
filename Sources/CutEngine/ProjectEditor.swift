@@ -16,7 +16,7 @@ public enum ProjectEditor {
             guard let a = an[asset.id] else { continue }
             let plan = CutPlanner.plan(asset: asset, analysis: a,
                                        findings: (p.findings[asset.id] ?? []) + (alt[asset.id] ?? []),
-                                       pacing: p.pacing,
+                                       pacing: p.feel,
                                        manual: p.manualRemovals.filter { $0.assetId == asset.id },
                                        forceKeep: p.restored[asset.id] ?? [],
                                        splitPoints: p.splits[asset.id] ?? [])
@@ -53,6 +53,7 @@ public enum ProjectEditor {
 
     public static func setPacing(_ p: inout Project, _ an: Analyses, _ pacing: Pacing) {
         p.pacing = pacing
+        p.feelOverride = nil
         replan(&p, an)
     }
 
@@ -212,7 +213,7 @@ public enum ProjectEditor {
     /// The source range to cut for a run of words. Whisper's word edges lag into the next word after a
     /// pause, so each edge goes into the nearest measured pause when there is one close by; only inside
     /// continuous speech does it fall back to the quietest moment between the words.
-    public static func removalSpan(_ a: MediaAnalysis, _ r: ClosedRange<Int>, assetDuration: Double, pacing: Pacing = .tight) -> TimeSpan {
+    public static func removalSpan(_ a: MediaAnalysis, _ r: ClosedRange<Int>, assetDuration: Double, pacing: Feel = Pacing.tight.feel) -> TimeSpan {
         let w = a.words
         let i = r.lowerBound, j = r.upperBound
         let start: Double = i == 0 ? 0 : edge(a, after: i - 1, keepSide: .before, pacing: pacing)
@@ -223,7 +224,7 @@ public enum ProjectEditor {
     enum Side { case before, after }
 
     /// The cut point between word k and word k+1. `keepSide` is the side that stays in the edit.
-    static func edge(_ a: MediaAnalysis, after k: Int, keepSide: Side, pacing: Pacing) -> Double {
+    static func edge(_ a: MediaAnalysis, after k: Int, keepSide: Side, pacing: Feel) -> Double {
         let w = a.words
         let b = (w[k].end + w[k + 1].start) / 2
         var gaps: [TimeSpan] = []
@@ -259,7 +260,7 @@ public enum ProjectEditor {
 
     /// The source range to bring back for a run of words: the words plus the pacing's room either side,
     /// edges in the pauses (the mirror image of a cut), so a restore puts back exactly what a cut took.
-    public static func restoreSpan(_ a: MediaAnalysis, _ r: ClosedRange<Int>, assetDuration: Double, pacing: Pacing = .tight) -> TimeSpan {
+    public static func restoreSpan(_ a: MediaAnalysis, _ r: ClosedRange<Int>, assetDuration: Double, pacing: Feel = Pacing.tight.feel) -> TimeSpan {
         let i = r.lowerBound, j = r.upperBound
         let start = i == 0 ? 0 : edge(a, after: i - 1, keepSide: .after, pacing: pacing)
         let end = j + 1 >= a.words.count ? assetDuration : edge(a, after: j, keepSide: .before, pacing: pacing)
@@ -269,12 +270,12 @@ public enum ProjectEditor {
     public static func removeWords(_ p: inout Project, _ an: Analyses, asset: String, _ r: ClosedRange<Int>, note: String? = nil) {
         guard let m = p.asset(asset), let a = an[asset], r.lowerBound >= 0, r.upperBound < a.words.count else { return }
         let text = a.words[r].map(\.text).joined(separator: " ")
-        removeSource(&p, an, asset: asset, removalSpan(a, r, assetDuration: m.duration, pacing: p.pacing), note: note ?? "“\(text)”")
+        removeSource(&p, an, asset: asset, removalSpan(a, r, assetDuration: m.duration, pacing: p.feel), note: note ?? "“\(text)”")
     }
 
     public static func restoreWords(_ p: inout Project, _ an: Analyses, asset: String, _ r: ClosedRange<Int>) {
         guard let m = p.asset(asset), let a = an[asset], r.lowerBound >= 0, r.upperBound < a.words.count else { return }
-        restoreSource(&p, an, asset: asset, restoreSpan(a, r, assetDuration: m.duration, pacing: p.pacing))
+        restoreSource(&p, an, asset: asset, restoreSpan(a, r, assetDuration: m.duration, pacing: p.feel))
     }
 
     public static func isKept(_ w: Word, asset: String, in clips: [Clip]) -> Bool {

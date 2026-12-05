@@ -68,7 +68,8 @@ public enum CompositionBuilder {
     }
 
     /// `speech` (timeline spans where someone talks) lets music dip under the voices.
-    public static func build(_ project: Project, speech: [ClosedRange<Double>] = []) async throws -> Built {
+    /// With `proxies`, picture comes from the light proxy files where there are some (sound always from the originals).
+    public static func build(_ project: Project, speech: [ClosedRange<Double>] = [], proxies: Bool = false) async throws -> Built {
         let comp = AVMutableComposition()
         func track(_ t: AVMediaType) throws -> AVMutableCompositionTrack {
             guard let x = comp.addMutableTrack(withMediaType: t, preferredTrackID: kCMPersistentTrackID_Invalid) else {
@@ -85,7 +86,17 @@ public enum CompositionBuilder {
         func tracks(_ asset: MediaAsset) async throws -> (AVAssetTrack?, AVAssetTrack?, CGAffineTransform, CGSize) {
             if let c = cache[asset.id] { return c }
             let av = AVURLAsset(url: URL(fileURLWithPath: asset.path), options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
-            let v = try await av.loadTracks(withMediaType: .video).first
+            var v = try await av.loadTracks(withMediaType: .video).first
+            if proxies, let px = project.proxies[asset.id], FileManager.default.fileExists(atPath: px) {
+                let pav = AVURLAsset(url: URL(fileURLWithPath: px), options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+                if let pv = try? await pav.loadTracks(withMediaType: .video).first {
+                    // The frame size stays the original's; the proxy is scaled up to fill it.
+                    if cache["size:" + asset.id] == nil, let ov = v {
+                        cache["size:" + asset.id] = (nil, nil, try await ov.load(.preferredTransform), try await ov.load(.naturalSize))
+                    }
+                    v = pv; sources.append(pav)
+                }
+            }
             let a = try await av.loadTracks(withMediaType: .audio).first
             let tf = try await v?.load(.preferredTransform) ?? .identity
             let size = try await v?.load(.naturalSize) ?? .zero
@@ -99,7 +110,8 @@ public enum CompositionBuilder {
         var renderSize = CGSize(width: 1920, height: 1080)
         var frameDuration = CMTime(value: 1001, timescale: 60000)
         if let first = ps.first.flatMap({ project.asset($0.clip.videoAsset) }) {
-            let (_, _, tf, size) = try await tracks(first)
+            var (_, _, tf, size) = try await tracks(first)
+            if let o = cache["size:" + first.id] { tf = o.2; size = o.3 }
             let r = size.applying(tf)
             renderSize = CGSize(width: abs(r.width), height: abs(r.height))
             frameDuration = CMTime(value: CMTimeValue(first.fpsDen), timescale: CMTimeScale(first.fpsNum))
@@ -191,6 +203,15 @@ public enum CompositionBuilder {
         // outgoing shot of a dissolve (fading out), then the incoming one.
         var edges = Set([0.0, total])
         for l in layers { edges.insert(max(0, l.from)); edges.insert(min(total, l.to)) }
+        let punches = project.placedPunches
+        for z in punches where z.start > 0 && z.start < total {
+            edges.insert(z.start)
+            // Ramps are drawn as short straight pieces (15 a second) so the easing reads as a curve.
+            if z.punch.ramp > 0.01 {
+                var t = z.start
+                while t < min(total, z.start + z.punch.ramp) { t += 1.0 / 15; edges.insert(min(total, min(t, z.start + z.punch.ramp))) }
+            }
+        }
         let cuts = edges.filter { $0 >= 0 && $0 <= total }.sorted()
         var instructions: [AVMutableVideoCompositionInstruction] = []
         for (a, b) in zip(cuts, cuts.dropFirst()) where b - a > 1e-4 {
@@ -201,7 +222,14 @@ public enum CompositionBuilder {
             ins.timeRange = CMTimeRange(start: ct(a), end: ct(b))
             ins.layerInstructions = here.map { l in
                 let li = AVMutableVideoCompositionLayerInstruction(assetTrack: l.track)
-                li.setTransform(l.tf, at: ct(a))
+                // Punch-ins zoom the story picture only (not B-roll or graphics).
+                if l.z == 0, !punches.isEmpty {
+                    let z0 = project.zoom(at: a, punches), z1 = project.zoom(at: b - 1e-4, punches)
+                    let t0 = l.tf.concatenating(Punches.transform(z0, renderSize: renderSize))
+                    if abs(z0.0 - z1.0) > 1e-4 {
+                        li.setTransformRamp(fromStart: t0, toEnd: l.tf.concatenating(Punches.transform(z1, renderSize: renderSize)), timeRange: ins.timeRange)
+                    } else { li.setTransform(t0, at: ct(a)) }
+                } else { li.setTransform(l.tf, at: ct(a)) }
                 if !l.top, l.fadeOut > 0, here.filter({ !$0.top }).count > 1, l.to - l.fadeOut <= a + 1e-6 {
                     let s0 = l.to - l.fadeOut
                     let o0 = Float(1 - (a - s0) / l.fadeOut), o1 = Float(1 - (b - s0) / l.fadeOut)

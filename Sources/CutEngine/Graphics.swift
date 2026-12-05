@@ -79,7 +79,24 @@ extension Project {
 // MARK: - Studio
 
 /// Runs the design of one graphic, start to finish: folder, references, the design agent, checks, render.
+/// Lets `limit` jobs run at once.
+public actor Gate {
+    let limit: Int
+    var running = 0
+    var waiting: [CheckedContinuation<Void, Never>] = []
+    public init(_ limit: Int) { self.limit = limit }
+    public func enter() async {
+        if running < limit { running += 1; return }
+        await withCheckedContinuation { waiting.append($0) }
+    }
+    public func leave() {
+        if waiting.isEmpty { running -= 1 } else { waiting.removeFirst().resume() }
+    }
+}
+
 public enum GraphicStudio {
+    /// Three graphics are designed at once (each is a Claude Code session plus a headless browser render).
+    public static let designers = Gate(3)
     public static let hyperframes = "hyperframes@0.9.67"
     public static let fps = 30
 
@@ -89,6 +106,10 @@ public enum GraphicStudio {
     /// `progress` gets short plain-English steps ("Reviewing it over the footage").
     public static func design(_ g0: Graphic, project: Project, analyses: [String: MediaAnalysis], projectDir: String,
                            progress: @escaping (String) -> Void) async throws -> Graphic {
+        // A few designers work at once; the rest wait their turn.
+        progress("Waiting for a free designer")
+        await designers.enter()
+        defer { Task { await designers.leave() } }
         var g = g0
         let dir = folder(projectDir, g.id)
         let fm = FileManager.default
@@ -134,6 +155,12 @@ public enum GraphicStudio {
             _ = try run(ffmpeg, ["-v", "error", "-y", "-ss", String(format: "%.3f", dur * f), "-i", dir + "/reference/footage.mp4",
                                  "-frames:v", "1", "-q:v", "3", dir + "/reference/frame-\(i + 1).jpg"], timeout: 60)
         }
+        // Frames of the reference video the editor wants to match.
+        for (i, f) in (project.reference?.frames ?? []).enumerated() where fm.fileExists(atPath: f) {
+            let dest = dir + "/reference/style-\(i + 1).jpg"
+            try? fm.removeItem(atPath: dest)
+            try? fm.copyItem(atPath: f, toPath: dest)
+        }
         let speech = spoken(project, analyses, from: start, duration: dur)
         let words = wordTimes(project, analyses, from: start, duration: dur)
         if let d = try? JSONSerialization.data(withJSONObject: words.map { ["start": ($0.0 * 1000).rounded() / 1000, "end": ($0.1 * 1000).rounded() / 1000, "word": $0.2] },
@@ -168,6 +195,8 @@ public enum GraphicStudio {
                               "-o", movie, "--quiet"], timeout: 1800, cwd: dir)
         guard fm.fileExists(atPath: movie) else { throw EngineError.toolFailed("hyperframes render", r.status, String((r.stderr + r.stdout).suffix(2000))) }
         try verify(movie, duration: dur)
+        progress("Compressing")
+        await lighten(movie)
 
         // 6. Keep this version.
         _ = try run(git, ["add", "-A"], cwd: dir)
@@ -294,6 +323,28 @@ public enum GraphicStudio {
         \(p.brand.isEmpty ? "None set: design what suits this video and the brief." : p.brand.summary)
         \(p.brand.logo.map { "The logo is in assets/\(($0 as NSString).lastPathComponent)." } ?? "")
         """
+        // What else is on screen meanwhile, so graphics don't pile on top of each other.
+        if let me = p.timelineTime(asset: g.anchorAsset, source: g.anchorSource) {
+            let others = p.placedGraphics.filter { $0.graphic.id != g.id && $0.start < me + duration && $0.start + $0.graphic.duration > me }
+            if !others.isEmpty {
+                s += "\n\n## Also on screen at the same time (keep clear of them)\n" + others.map { o in
+                    o.graphic.captions
+                        ? String(format: "- Captions (%.1f–%.1f s from this graphic's start): they own the bottom third of the frame; stay out of it.", o.start - me, o.start - me + o.graphic.duration)
+                        : String(format: "- “%@” (%.1f–%.1f s from this graphic's start): %@", o.graphic.label, o.start - me, o.start - me + o.graphic.duration, String(o.graphic.brief.prefix(160)))
+                }.joined(separator: "\n")
+            }
+        }
+        if let r = p.reference, !r.frames.isEmpty {
+            s += """
+
+
+            ## Reference video to match
+            reference/style-1.jpg … style-\(r.frames.count).jpg are frames of "\(r.name)", the video the editor wants this \
+            to look like. Study its captions and graphics closely (typeface weight, case, outline, colours, sizes, \
+            placement, how busy it is) and match that style, unless the brief asks for something else.
+            \(r.designBrief)
+            """
+        }
         return s
     }
 
@@ -394,6 +445,45 @@ public enum GraphicStudio {
         let maxes = a.stdout.split(separator: "\n").filter { $0.contains("YMAX") }.compactMap { $0.split(separator: "=").last.flatMap { Double($0) } }
         _ = a.stderr.split(separator: "\n").compactMap { $0.split(separator: "=").last.flatMap { Double($0) } }
         if !maxes.isEmpty, maxes.max()! < 8 { throw EngineError.other("The render is empty: nothing visible was drawn") }
+    }
+
+    /// Re-encodes a ProRes 4444 render as HEVC with alpha (~10× smaller; AVFoundation plays and composites it).
+    /// Kept only if the alpha survives; otherwise the ProRes stays.
+    static func lighten(_ movie: String) async {
+        let src = AVURLAsset(url: URL(fileURLWithPath: movie))
+        guard let ex = AVAssetExportSession(asset: src, presetName: AVAssetExportPresetHEVCHighestQualityWithAlpha) else { return }
+        let tmp = (movie as NSString).deletingPathExtension + ".hevc.mov"
+        try? FileManager.default.removeItem(atPath: tmp)
+        ex.outputURL = URL(fileURLWithPath: tmp)
+        ex.outputFileType = .mov
+        await ex.export()
+        guard ex.status == .completed, await hasAlpha(tmp, reference: movie) else { try? FileManager.default.removeItem(atPath: tmp); return }
+        _ = try? FileManager.default.replaceItemAt(URL(fileURLWithPath: movie), withItemAt: URL(fileURLWithPath: tmp))
+    }
+
+    /// True when a movie decodes with real transparency where the reference has it (checked at its busiest frame).
+    static func hasAlpha(_ path: String, reference: String) async -> Bool {
+        func alphaStats(_ p: String, at t: Double) async -> (min: UInt8, max: UInt8)? {
+            let gen = AVAssetImageGenerator(asset: AVURLAsset(url: URL(fileURLWithPath: p)))
+            gen.requestedTimeToleranceBefore = .zero; gen.requestedTimeToleranceAfter = .zero
+            guard let img = try? await gen.image(at: CMTime(seconds: t, preferredTimescale: 600)).image else { return nil }
+            let w = 160, h = max(1, Int(Double(img.height) / Double(img.width) * 160))
+            var buf = [UInt8](repeating: 0, count: w * h * 4)
+            guard let ctx = CGContext(data: &buf, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+            ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
+            ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+            var lo: UInt8 = 255, hi: UInt8 = 0
+            for i in stride(from: 3, to: buf.count, by: 4) { lo = min(lo, buf[i]); hi = max(hi, buf[i]) }
+            return (lo, hi)
+        }
+        let d = (try? await AVURLAsset(url: URL(fileURLWithPath: reference)).load(.duration).seconds) ?? 0
+        for f in [0.5, 0.3, 0.7] {
+            guard let r = await alphaStats(reference, at: d * f), r.max > 40 else { continue }   // something drawn here
+            guard let x = await alphaStats(path, at: d * f) else { return false }
+            return x.min < 20 && x.max > 40                                                   // clear background, visible drawing
+        }
+        return false
     }
 
     static func latestTag(_ git: String, _ dir: String) -> Int? {

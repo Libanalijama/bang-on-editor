@@ -54,7 +54,7 @@ final class CutPlannerTests: XCTestCase {
         let a = analysis([(1, 3), (4, 6), (8, 10)])
         let manual = [RemovedRange(id: "m", assetId: "a", span: TimeSpan(4, 6), reason: .manual, note: "")]
         for pacing in Pacing.allCases {
-            let plan = CutPlanner.plan(asset: asset, analysis: a, findings: [], pacing: pacing, manual: manual, splitPoints: [9])
+            let plan = CutPlanner.plan(asset: asset, analysis: a, findings: [], pacing: pacing.feel, manual: manual, splitPoints: [9])
             XCTAssertFalse(plan.clips.contains { $0.srcIn < 5 && $0.srcOut > 5 }, "manual removal lost at \(pacing)")
             XCTAssertTrue(plan.clips.contains { abs($0.srcOut - 9) < asset.frameDuration }, "split lost at \(pacing)")
         }

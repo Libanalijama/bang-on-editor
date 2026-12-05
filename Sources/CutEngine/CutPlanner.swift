@@ -16,8 +16,12 @@ public enum CutPlanner {
         var hasWords = true
     }
 
+    public static func plan(asset: MediaAsset, analysis: MediaAnalysis, findings: [FlubDetector.Finding], pacing: Pacing) -> Plan {
+        plan(asset: asset, analysis: analysis, findings: findings, pacing: pacing.feel)
+    }
+
     public static func plan(asset: MediaAsset, analysis: MediaAnalysis, findings: [FlubDetector.Finding],
-                            pacing: Pacing, manual: [RemovedRange] = [], forceKeep: [TimeSpan] = [], splitPoints: [Double] = []) -> Plan {
+                            pacing: Feel, manual: [RemovedRange] = [], forceKeep: [TimeSpan] = [], splitPoints: [Double] = []) -> Plan {
         let words = analysis.words
         var removedBy = [Int?](repeating: nil, count: words.count)
         for (fi, f) in findings.enumerated() { for w in f.from...f.to where w < words.count { removedBy[w] = fi } }

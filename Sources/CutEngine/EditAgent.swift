@@ -87,6 +87,7 @@ public enum EditAgent {
         public var db: Double?
         public var duck: Double?
         public var lufs: Double?
+        public var zoom: Double?
         public init(op: String, from: Int? = nil, to: Int? = nil, id: String? = nil, pacing: String? = nil, index: Int? = nil,
                     note: String? = nil, take: Int? = nil, clip: Int? = nil, order: [Int]? = nil, angle: Int? = nil,
                     seconds: Double? = nil, start: Double? = nil, brief: String? = nil, label: String? = nil,
@@ -275,6 +276,15 @@ public enum EditAgent {
             let at = wordAt(s.anchorAsset, s.anchorSource).map { "word \($0)" } ?? "?"
             timeline.append("s\(k + 1): \(s.kind.rawValue) \(s.name) at \(at)\(placedS[s.id] == nil ? " (its moment is cut)" : ""), \(String(format: "%.1fs, %+.0f dB, dips %.0f dB under speech", s.duration, s.gainDb, s.duckDb))")
         }
+        if let r = p.reference {
+            timeline.append("REFERENCE VIDEO being matched: \(r.name): \(r.measured). Look: \(r.summary.prefix(400))"
+                + (r.captions.isEmpty ? "" : " Captions: \(r.captions.prefix(200))") + (r.music.isEmpty ? "" : " Music: \(r.music.prefix(150))"))
+        }
+        if let f = p.feelOverride { timeline.append(String(format: "Pauses matched to the reference: up to %.2fs kept", f.maxPause)) }
+        if !p.punches.isEmpty {
+            let zs = p.placedPunches.filter { $0.punch.zoom > 1.001 }
+            timeline.append("Punch-in zooms: \(zs.count) on the edit" + (zs.first.map { String(format: " (%.0f%%)", ($0.punch.zoom - 1) * 100) } ?? ""))
+        }
         timeline.append("Export loudness: " + (p.mix.loudness.map { String(format: "%.0f LUFS", $0) } ?? "off"))
 
         var here = "Playhead: \(formatTime(c.playhead, fps: fps)) on the edit"
@@ -370,9 +380,22 @@ public enum EditAgent {
         - {"op":"sfx","clip":N,"index":W,"db":D}: sound file N as a sound effect starting at word W (default -3 dB).
         - {"op":"sound_level","id":"s2","db":D,"duck":X}: change a sound's level and/or how far it dips under speech.
         - {"op":"remove_sound","id":"s2"}
+        - {"op":"punch_ins","seconds":S,"zoom":Z,"style":"smooth|cut|push"}: zooms on the talking shots (the same \
+        shot, zoomed, alternating with the wide), about every S seconds, Z = zoom factor (1.1 subtle … 1.3 strong; \
+        default 1.15). style: smooth = eased zooms (default; hard on jump cuts), cut = hard punches (MrBeast), push = \
+        slow creeping push-ins (documentary/Nico calm). Placed on jump cuts and pauses, never mid-word. zoom 1 removes them.
+        - {"op":"match_reference"}: re-apply the reference video's style (pauses, punch-ins, graphics look) to the \
+        edit as it is now. Only when a REFERENCE VIDEO is listed.
         - {"op":"loudness","lufs":-14}: loudness of the export (-14 YouTube/social, -16 podcasts, -23 broadcast; 0 = off).
 
         HOW TO DECIDE:
+        - A request for a "highly edited", "YouTube", "MrBeast", "Nico", "viral" or "make it pop" edit is a full pass, \
+        in ONE answer: tighten the pacing, punch_ins (cut style ~every 2-3s for MrBeast energy; smooth ~4s for calmer), \
+        captions in that creator's style for the whole edit, and 4-8 graphics on the moments that matter (the hook in \
+        the first seconds, every number or claim, reveals, jokes, lists, names), each brief written like a top motion \
+        designer would (fluid GSAP motion: overshoot, squash and stretch, staggered letters, kinetic type timed to the \
+        words). Add music and sound effects (whoosh/pop on graphic hits) if SOUND FILES are listed. Graphics must not \
+        overlap each other or the captions' area at the same time; leave the captions the bottom third.
         - The project state above (footage, cuts, TIMELINE EXTRAS) is the truth. If the conversation mentions a \
         graphic, B-roll or change that isn't listed there, it was undone or failed: make it again, don't say it's there.
         - "this", "this bit", "here", "that line" mean the selection if there is one, otherwise the sentence at the playhead.
@@ -422,6 +445,7 @@ public enum EditAgent {
             case "captions": return "captions"
             case "remove_sound", "sound_level": return "\(o.op) \(o.id ?? "?")"
             case "loudness": return "loudness \(o.lufs ?? 0)"
+            case "punch_ins": return "punch_ins \(o.zoom ?? 1.15)"
             case "graphic": return "graphic “\(o.label ?? o.brief?.prefix(40).description ?? "")”"
             case "revise_graphic", "move_graphic", "remove_graphic": return "\(o.op) \(o.id ?? "?")"
             default: return o.op
@@ -550,7 +574,7 @@ public enum EditAgent {
                         guard let k = o.angle, k >= 1, k <= g.angles.count else { continue }
                         target = g.angles[k - 1].assetId
                     }
-                    let span = ProjectEditor.restoreSpan(a, part.range, assetDuration: m.duration, pacing: p.pacing)
+                    let span = ProjectEditor.restoreSpan(a, part.range, assetDuration: m.duration, pacing: p.feel)
                     ProjectEditor.setAngle(&p, an, asset: part.assetId, span, angle: target)
                     mark(part.assetId, a.words[part.range.lowerBound].start)
                     did = true
@@ -698,6 +722,18 @@ public enum EditAgent {
                 if let d = o.db { p.sounds[k - 1].gainDb = max(-40, min(12, d)) }
                 if let d = o.duck { p.sounds[k - 1].duckDb = max(0, min(40, d)) }
                 applied.append(String(format: "s%d %@: %+.0f dB, dips %.0f dB under speech", k, p.sounds[k - 1].name, p.sounds[k - 1].gainDb, p.sounds[k - 1].duckDb))
+            case "punch_ins":
+                let z = o.zoom ?? 1.15
+                if z <= 1.001 {
+                    applied.append("Removed \(p.punches.count) punch-ins"); p.punches = []
+                } else {
+                    let motion = Punches.Motion(rawValue: o.style ?? "") ?? .smooth
+                    p.punches = Punches.plan(p, an, every: max(0.8, o.seconds ?? 3), zoom: min(1.6, z), motion: motion)
+                    applied.append(String(format: "%d punch-ins about every %.1fs (%.0f%%)", p.punches.count, max(0.8, o.seconds ?? 3), (min(1.6, z) - 1) * 100))
+                }
+            case "match_reference":
+                guard let r = p.reference else { rejected.append("match_reference: no reference video"); continue }
+                applied += StyleMatch.apply(r, to: &p, an)
             case "loudness":
                 let v = o.lufs ?? -14
                 p.mix.loudness = v == 0 ? nil : max(-31, min(-8, v))
