@@ -394,7 +394,9 @@ public enum EditAgent {
         changes it later.
         - {"op":"stock","query":"robot arm in a factory","from":A,"to":B,"effect":"…"}: STOCK FOOTAGE as B-roll over words \
         A..B — downloaded from Pexels by what it should show (a short concrete visual description, 2-6 words, no \
-        names of people or brands). Use it whenever the edit needs pictures the footage doesn't have.
+        names of people or brands). Use it whenever the edit needs pictures the footage doesn't have. Never use stock \
+        to stand for a real person who is named (a stranger shown while "Kiran" is said reads as Kiran): show what \
+        they do or a graphic with their name instead.
         - {"op":"transition","index":N,"style":"whip|glitch|flash","seconds":0.3}: a quick whip pan, glitch or white \
         flash centred on word N (at a cut, or where B-roll or a graphic comes in). {"op":"remove_transition","id":"t2"}
         - {"op":"dissolve","index":N,"seconds":0.5}: dissolve at the cut just before word N (0 = straight cut again).

@@ -16,6 +16,33 @@ public enum Stock {
         return k?.isEmpty == false ? k : nil
     }
 
+    /// Without a Pexels key, stock comes from this folder of the editor's own clips (named for what they show).
+    public static var localFolder: String { NSHomeDirectory() + "/Library/Application Support/BangOnEditor/B-roll" }
+
+    /// The local clip whose name best matches the query (shared words), unused ones first; copied into the project.
+    public static func pickLocal(_ query: String, avoid: Set<String>, into dir: String) throws -> String {
+        let fm = FileManager.default
+        let exts: Set<String> = ["mp4", "mov", "m4v"]
+        let files = ((try? fm.contentsOfDirectory(atPath: localFolder)) ?? [])
+            .filter { exts.contains(($0 as NSString).pathExtension.lowercased()) && !$0.hasPrefix(".") }.sorted()
+        guard !files.isEmpty else { throw EngineError.other("No stock: no Pexels key and no clips in \(localFolder)") }
+        func words(_ t: String) -> Set<String> {
+            Set(t.lowercased().split { !$0.isLetter }.map { w in w.hasSuffix("s") && w.count > 3 ? String(w.dropLast()) : String(w) }.filter { $0.count > 2 })
+        }
+        let q = words(query)
+        let ranked = files.map { f in (f, words((f as NSString).deletingPathExtension).intersection(q).count) }
+            .sorted { a, b in
+                let ua = avoid.contains(a.0), ub = avoid.contains(b.0)
+                return ua != ub ? !ua : a.1 != b.1 ? a.1 > b.1 : a.0 < b.0
+            }
+        let name = ranked[0].0
+        let folder = dir + "/broll"
+        try fm.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        let dest = folder + "/" + name
+        if !fm.fileExists(atPath: dest) { try fm.copyItem(atPath: localFolder + "/" + name, toPath: dest) }
+        return dest
+    }
+
     public static func saveKey(_ key: String) {
         let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
         if k.isEmpty { try? FileManager.default.removeItem(atPath: keyFile); return }
@@ -66,6 +93,15 @@ public enum Stock {
                                progress: @escaping (String) -> Void = { _ in }) async -> (ops: [EditAgent.Operation], media: [MediaAsset], notes: [String]) {
         var out: [EditAgent.Operation] = [], media: [MediaAsset] = [], notes: [String] = []
         // Clips already in the project are not picked again.
+        var usedLocal = Set<String>()
+        func get(_ q: String, _ min: Double) async throws -> String {
+            if apiKey == nil {
+                let path = try pickLocal(q, avoid: usedLocal, into: dir)
+                usedLocal.insert((path as NSString).lastPathComponent); return path
+            }
+            let got = try await fetch(q, minSeconds: min, avoid: used, into: dir)
+            used.insert(got.id); return got.path
+        }
         var used = Set(((try? FileManager.default.contentsOfDirectory(atPath: dir + "/broll")) ?? []).compactMap { n -> Int? in
             n.range(of: "-pexels-").flatMap { Int(n[$0.upperBound...].prefix { $0.isNumber }) }
         })
@@ -75,7 +111,7 @@ public enum Stock {
                 var files: [String] = []
                 for q in qs {
                     progress("Finding stock footage: \(q)")
-                    do { let got = try await fetch(q, minSeconds: 4, avoid: used, into: dir); used.insert(got.id); files.append(got.path) }
+                    do { files.append(try await get(q, 4)) }
                     catch { notes.append("stock “\(q)” for a graphic: \(error.localizedDescription)") }
                 }
                 o.files = (o.files ?? []) + files
@@ -85,9 +121,7 @@ public enum Stock {
             guard let q = o.query ?? o.brief, !q.isEmpty else { notes.append("stock: needs a query"); continue }
             progress("Finding stock footage: \(q)")
             do {
-                let got = try await fetch(q, avoid: used, into: dir)
-                used.insert(got.id)
-                let m = try await MediaProbe.probe(path: got.path)
+                let m = try await MediaProbe.probe(path: try await get(q, 6))
                 media.append(m)
                 o.op = "broll"; o.asset = m.id
                 out.append(o)

@@ -77,7 +77,9 @@ public struct SoundLibrary: Codable {
 
     /// The saved library as it is (scanned once if there is none yet), without a rescan: quick.
     public static func cached() -> SoundLibrary {
-        if let lib = try? JSONDecoder().decode(SoundLibrary.self, from: Data(contentsOf: URL(fileURLWithPath: file))) { return lib }
+        // A folder added since the last scan (the editor's own pack, installed later) is scanned straight away.
+        if let lib = try? JSONDecoder().decode(SoundLibrary.self, from: Data(contentsOf: URL(fileURLWithPath: file))),
+           Set(defaultFolders).isSubset(of: Set(lib.folders)) { return lib }
         return load()
     }
 
@@ -116,7 +118,7 @@ public struct SoundLibrary: Codable {
         guard !pool.isEmpty else { return nil }
         // Short hits read best as one clean sound: the editor's own pack first (library packs often hold
         // several pops in one file, or a long tail).
-        if ["pop", "click", "ding", "camera", "glitch"].contains(k) {
+        if ["pop", "click", "ding", "camera", "glitch", "impact"].contains(k) {
             let own = pool.filter { $0.path.hasPrefix(Self.packFolder + "/") }
             if !own.isEmpty { pool = own }
         }

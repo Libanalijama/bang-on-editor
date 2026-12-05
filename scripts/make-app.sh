@@ -14,6 +14,7 @@ RT=$(ls -t "$HOME"/.npm/_npx/*/node_modules/hyperframes/dist/hyperframe.runtime.
 if [ -z "$RT" ]; then npx --yes hyperframes@0.9.67 --version >/dev/null 2>&1 || true
   RT=$(ls -t "$HOME"/.npm/_npx/*/node_modules/hyperframes/dist/hyperframe.runtime.iife.js 2>/dev/null | head -1 || true); fi
 [ -n "$RT" ] && cp "$RT" "$APP/Contents/Resources/hyperframe.runtime.iife.js"
+cp "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -22,6 +23,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleDisplayName</key><string>Bang On Editor</string>
   <key>CFBundleIdentifier</key><string>com.bangon.editor</string>
   <key>CFBundleExecutable</key><string>BangOnEditor</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
   <key>CFBundleVersion</key><string>1</string>
