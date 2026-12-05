@@ -92,6 +92,8 @@ public enum EditAgent {
         public var word: String?
         public var fix: String?
         public var size: Double?
+        public var caps: Bool?
+        public var chars: Int?
         public var look: String?
         public var exposure: Double?
         public var contrast: Double?
@@ -392,7 +394,8 @@ public enum EditAgent {
         - {"op":"brand","font":"…","colors":["#RRGGBB",…],"style":"house style notes"}: the house look every new graphic starts from.
         - {"op":"subtitles","size":0.045}: plain subtitles for the whole edit: white text with a soft shadow, centred \
         low in one fixed place, no animation, instant. THE DEFAULT for "captions" or "subtitles". size = text height \
-        as a share of the frame (0.035 small … 0.06 big). {"op":"remove_subtitles"} takes them off.
+        as a share of the frame (0.035 small … 0.06 big). "caps":true for ALL-CAPS text, "chars":N for the most \
+        characters per line (short, punchy cues ≈ 20). {"op":"remove_subtitles"} takes them off.
         - {"op":"fix_word","word":"Raphae","fix":"Raphael"}: correct how a word is spelled in the subtitles and the \
         .srt (every time it appears). Use it when the transcript misheard a name or word.
         - {"op":"captions","brief":"the caption style","from":A,"to":B}: DESIGNED, animated captions by the motion \
@@ -777,6 +780,8 @@ public enum EditAgent {
             case "subtitles":
                 var st = p.subtitles ?? Subtitles()
                 if let z = o.size { st.size = max(0.025, min(0.09, z)) }
+                if let c = o.caps { st.caps = c }
+                if let n = o.chars { st.maxChars = max(8, min(80, n)) }
                 p.subtitles = st
                 applied.append(String(format: "Plain subtitles for the whole edit (text %.1f%% of the frame height)", st.size * 100))
             case "remove_subtitles":
@@ -796,7 +801,8 @@ public enum EditAgent {
                     g = base; g.cameras = cams; g.lut = lut
                 }
                 if let x = o.exposure { g.exposure = max(-2, min(2, g.exposure + x)) }
-                if let x = o.contrast { g.contrast = max(0.5, min(1.6, x)) }
+                // Contrast is a multiplier (1 = as shot); a small number like 0.1 means "a bit more", not "flatten it".
+                if let x = o.contrast { g.contrast = max(0.5, min(1.6, abs(x) < 0.4 ? g.contrast + x : x)) }
                 if let x = o.saturation { g.saturation = max(0, min(2, x)) }
                 if let x = o.warmth { g.warmth = max(-3, min(3, g.warmth + x)) }
                 if let x = o.tint { g.tint = max(-3, min(3, g.tint + x)) }

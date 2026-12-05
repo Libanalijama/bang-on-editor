@@ -131,6 +131,7 @@ public enum CompositionBuilder {
         }
         var mixParams: [AVMutableAudioMixInputParameters] = aTracks.map { AVMutableAudioMixInputParameters(track: $0) }
         let oaParams = AVMutableAudioMixInputParameters(track: oaTrack)
+        var extraOverlayParams: [AVMutableAudioMixInputParameters] = []
         let fadeLen = fade
 
         for (i, pc) in ps.enumerated() {
@@ -152,18 +153,32 @@ public enum CompositionBuilder {
             }
         }
         let total = ps.last.map { $0.start + $0.clip.duration } ?? 0
-        for (o, start) in project.placedOverlays {
+        // B-roll in time order (an insert before an existing piece would push it later), overlapping ones on
+        // tracks of their own.
+        var oLanes: [(track: AVMutableCompositionTrack, end: Double)] = [(oTrack, 0)]
+        var oaLanes: [(track: AVMutableCompositionTrack, end: Double)] = [(oaTrack, 0)]
+        for (o, start) in project.placedOverlays.sorted(by: { $0.start < $1.start }) {
             guard let m = project.asset(o.assetId) else { continue }
             let (srcV, srcA, tf, size) = try await tracks(m)
             let len = min(o.duration, total - start)
             guard len > 0.04 else { continue }
             if let srcV {
-                try? oTrack.insertTimeRange(CMTimeRange(start: ct(o.srcIn), duration: ct(len)), of: srcV, at: ct(start))
-                layers.append(Layer(track: oTrack, from: start, to: start + len, tf: fit(tf, size), fadeOut: 0, top: true, z: 1))
+                let lane: Int
+                if let i = oLanes.firstIndex(where: { $0.end <= start + 1e-6 }) { lane = i } else { oLanes.append((try track(.video), 0)); lane = oLanes.count - 1 }
+                if (try? oLanes[lane].track.insertTimeRange(CMTimeRange(start: ct(o.srcIn), duration: ct(len)), of: srcV, at: ct(start))) != nil {
+                    oLanes[lane].end = start + len
+                    layers.append(Layer(track: oLanes[lane].track, from: start, to: start + len, tf: fit(tf, size), fadeOut: 0, top: true, z: 1))
+                }
             }
             if let srcA, o.volume > 0 {
-                try? oaTrack.insertTimeRange(CMTimeRange(start: ct(o.srcIn), duration: ct(len)), of: srcA, at: ct(start))
-                oaParams.setVolume(o.volume, at: ct(start))
+                let lane: Int
+                if let i = oaLanes.firstIndex(where: { $0.end <= start + 1e-6 }) { lane = i } else { oaLanes.append((try track(.audio), 0)); lane = oaLanes.count - 1 }
+                if (try? oaLanes[lane].track.insertTimeRange(CMTimeRange(start: ct(o.srcIn), duration: ct(len)), of: srcA, at: ct(start))) != nil {
+                    oaLanes[lane].end = start + len
+                    let params = lane == 0 ? oaParams : AVMutableAudioMixInputParameters(track: oaLanes[lane].track)
+                    params.setVolume(o.volume, at: ct(start))
+                    if lane > 0 { extraOverlayParams.append(params) }
+                }
             }
         }
         // Music and sound effects: tracks of their own (a new one where two overlap), levels automated.
@@ -222,11 +237,13 @@ public enum CompositionBuilder {
                 while t < min(total, z.start + z.punch.ramp) { t += 1.0 / 15; edges.insert(min(total, min(t, z.start + z.punch.ramp))) }
             }
         }
-        let cuts = edges.filter { $0 >= 0 && $0 <= total }.sorted()
+        // Edges snapped to the composition's own ticks: two edges a hair apart would otherwise leave a
+        // skipped sliver, a gap AVFoundation refuses ("The video could not be composed", -11841).
+        let cuts = Set(edges.filter { $0 >= 0 && $0 <= total }.map { ($0 * 600).rounded() / 600 }).sorted()
         var instructions: [AVMutableVideoCompositionInstruction] = []
         // The editor's own compositor grades the footage and burns in subtitles; otherwise AVFoundation's.
         let grading = project.grade.isActive || burn != nil
-        for (a, b) in zip(cuts, cuts.dropFirst()) where b - a > 1e-4 {
+        for (a, b) in zip(cuts, cuts.dropFirst()) {
             let mid = (a + b) / 2
             let here = layers.filter { $0.from <= mid && $0.to > mid }
                 .sorted { x, y in x.z != y.z ? x.z > y.z : x.from < y.from }   // top first, then the earlier (outgoing) shot
@@ -264,7 +281,7 @@ public enum CompositionBuilder {
         vc.instructions = instructions
         if grading { vc.customVideoCompositorClass = GradingCompositor.self }
         let mix = AVMutableAudioMix()
-        mix.inputParameters = mixParams + [oaParams] + sTracks.map(\.params)
+        mix.inputParameters = mixParams + [oaParams] + extraOverlayParams + sTracks.map(\.params)
         return Built(composition: comp, audioMix: mix, videoComposition: instructions.isEmpty ? nil : vc,
                      renderSize: renderSize, frameDuration: frameDuration, sources: sources)
     }
@@ -304,6 +321,18 @@ public enum Exporter {
         }
         let built = try await CompositionBuilder.build(project, speech: speech, burn: burn)
         let vc = built.videoComposition
+        if ProcessInfo.processInfo.environment["BOE_VALIDATE"] != nil, let vc {
+            final class V: NSObject, AVVideoCompositionValidationHandling {
+                func videoComposition(_ c: AVVideoComposition, shouldContinueValidatingAfterFindingInvalidValueForKey k: String) -> Bool { print("INVALID key", k); return true }
+                func videoComposition(_ c: AVVideoComposition, shouldContinueValidatingAfterFindingEmptyTimeRange r: CMTimeRange) -> Bool { print("EMPTY", r.start.seconds, r.end.seconds); return true }
+                func videoComposition(_ c: AVVideoComposition, shouldContinueValidatingAfterFindingInvalidTimeRangeIn i: any AVVideoCompositionInstructionProtocol) -> Bool { print("BAD RANGE", i.timeRange.start.seconds, i.timeRange.end.seconds); return true }
+                func videoComposition(_ c: AVVideoComposition, shouldContinueValidatingAfterFindingInvalidTrackIDIn i: any AVVideoCompositionInstructionProtocol, layerInstruction l: AVVideoCompositionLayerInstruction, asset: AVAsset) -> Bool { print("BAD TRACK", l.trackID, i.timeRange.start.seconds); return true }
+            }
+            let ok = try await vc.isValid(for: built.composition, timeRange: CMTimeRange(start: .zero, duration: built.composition.duration), validationDelegate: V())
+            print("VALID", ok,
+                  "comp", built.composition.duration.seconds, "last", vc.instructions.last.map { $0.timeRange.end.seconds } ?? -1,
+                  "tracks", built.composition.tracks.map { "\($0.trackID):\($0.mediaType.rawValue):\($0.timeRange.end.seconds)" })
+        }
         let url = URL(fileURLWithPath: path)
         try? FileManager.default.removeItem(at: url)
         try await ExportQueue.run(progress: progress) {

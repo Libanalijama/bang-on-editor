@@ -12,14 +12,17 @@ public struct Subtitles: Codable, Equatable {
     public var bottom = 0.08
     /// Most characters per cue.
     public var maxChars = 42
+    /// ALL-CAPS text (bolder, the YouTube-channel look).
+    public var caps = false
     public init() {}
 
-    public enum CodingKeys: String, CodingKey { case size, bottom, maxChars }
+    public enum CodingKeys: String, CodingKey { case size, bottom, maxChars, caps }
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         size = try c.decodeIfPresent(Double.self, forKey: .size) ?? 0.045
         bottom = try c.decodeIfPresent(Double.self, forKey: .bottom) ?? 0.08
         maxChars = try c.decodeIfPresent(Int.self, forKey: .maxChars) ?? 42
+        caps = try c.decodeIfPresent(Bool.self, forKey: .caps) ?? false
     }
 
     /// The font used in export and preview, for a frame `height` pixels tall.
@@ -67,7 +70,8 @@ extension Captions {
     public static func subtitleCues(_ p: Project, _ an: [String: MediaAnalysis]) -> [Cue] {
         let style = p.subtitles ?? Subtitles()
         return cues(p, an, maxChars: style.maxChars).map { c in
-            Cue(start: c.start, end: c.end, text: c.text.split(separator: " ").map { p.fixWord(String($0)) }.joined(separator: " "))
+            let text = c.text.split(separator: " ").map { p.fixWord(String($0)) }.joined(separator: " ")
+            return Cue(start: c.start, end: c.end, text: style.caps ? text.uppercased() : text)
         }
     }
 }

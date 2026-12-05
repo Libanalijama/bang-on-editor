@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreImage
 import XCTest
 @testable import CutEngine
@@ -139,5 +140,35 @@ final class FinishTests: XCTestCase {
         XCTAssertEqual(p.soundFiles[0].path, proj + "/sfx/Whoosh 1.wav")
         XCTAssertEqual(p.sounds[0].path, proj + "/sfx/Whoosh 1.wav")
         XCTAssertTrue(FileManager.default.fileExists(atPath: proj + "/sfx/Whoosh 1.wav"))
+    }
+
+    func testSmallContrastIsAnAdjustmentNotAFlatPicture() {
+        var ops = [EditAgent.Operation]()
+        ops.append(try! JSONDecoder().decode(EditAgent.Operation.self, from: Data(#"{"op":"grade","look":"punchy","contrast":0.05}"#.utf8)))
+        let out = EditAgent.apply(ops, to: project(), analyses: [:])
+        XCTAssertEqual(out.project.grade.contrast, 1.20, accuracy: 0.001)
+    }
+
+    /// B-roll added late in the edit but early in time must not push the later B-roll past the end
+    /// (that made AVFoundation refuse the export: "The video could not be composed").
+    func testBrollInAnyOrderStaysInPlaceAndExports() async throws {
+        let ffmpeg = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"].first { FileManager.default.fileExists(atPath: $0) }
+        try XCTSkipUnless(ffmpeg != nil)
+        let path = NSTemporaryDirectory() + "src-\(UUID().uuidString).mov"
+        let run = Process(); run.executableURL = URL(fileURLWithPath: ffmpeg!)
+        run.arguments = ["-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=25:duration=12", "-pix_fmt", "yuv420p", path]
+        try run.run(); run.waitUntilExit()
+        let m = MediaAsset(id: "a", path: path, duration: 12, fpsNum: 25, fpsDen: 1, width: 320, height: 180,
+                           hasAudio: false, startTimecodeFrames: nil, startTimecode: nil)
+        var p = Project(name: "t", media: [m], clips: [Clip(assetId: "a", srcIn: 0, srcOut: 10)], removed: [], pacing: .tight)
+        p.overlays = [Overlay(assetId: "a", srcIn: 0, srcOut: 2, anchorAsset: "a", anchorSource: 7),
+                      Overlay(assetId: "a", srcIn: 0, srcOut: 4, anchorAsset: "a", anchorSource: 1),
+                      Overlay(assetId: "a", srcIn: 0, srcOut: 2, anchorAsset: "a", anchorSource: 4)]   // overlaps the one at 1
+        let b = try await CompositionBuilder.build(p)
+        for t in b.composition.tracks(withMediaType: .video) where t.timeRange.duration.seconds.isFinite {
+            XCTAssertLessThanOrEqual(t.timeRange.end.seconds, 10.01, "track \(t.trackID)")
+        }
+        let ok = try await b.videoComposition!.isValid(for: b.composition, timeRange: CMTimeRange(start: .zero, duration: b.composition.duration), validationDelegate: nil)
+        XCTAssertTrue(ok)
     }
 }

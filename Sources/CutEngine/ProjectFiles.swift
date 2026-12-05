@@ -135,8 +135,17 @@ public enum ExportQueue {
             if s.status == .completed { progress(1); return }
             if box.stalled && attempt < retries { attempt += 1; continue }
             throw EngineError.other(box.stalled ? String(format: "Export stalled (no progress for %.0fs)", stall)
-                                                : "Export failed: \(s.error?.localizedDescription ?? "unknown error")")
+                                                : "Export failed: \(ExportQueue.describe(s.error))")
         }
+    }
+
+    /// The message with AVFoundation's code and the underlying cause, so a failure can be traced.
+    static func describe(_ e: Error?) -> String {
+        guard let e = e as NSError? else { return "unknown error" }
+        var s = "\(e.localizedDescription) (\(e.domain) \(e.code))"
+        if let r = e.localizedFailureReason { s += " — \(r)" }
+        if let u = e.userInfo[NSUnderlyingErrorKey] as? NSError { s += " [underlying \(u.domain) \(u.code): \(u.localizedDescription)]" }
+        return s
     }
 
     final class Once: @unchecked Sendable {
