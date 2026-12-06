@@ -202,6 +202,7 @@ public enum GraphicStudio {
             let picks = GraphicLibrary.copy(GraphicLibrary.pick(for: g.label + " " + g.brief), into: dir + "/reference/library")
             var extra = picks.isEmpty ? "" : GraphicLibrary.note(picks)
             extra += Shotcraft.prepare(for: g.label + " " + g.brief, into: dir + "/reference")
+            extra += neighbours(of: g.id, project: project, start: start, duration: dur)
             if !extra.isEmpty, let h = FileHandle(forWritingAtPath: dir + "/brief.md") {
                 h.seekToEndOfFile()
                 h.write(Data(extra.utf8)); try? h.close()
@@ -717,6 +718,24 @@ public enum GraphicStudio {
         let d = (try? await AVURLAsset(url: URL(fileURLWithPath: movie)).load(.duration).seconds) ?? 0
         guard d > 0, let a = await alphaStats(movie, at: d * 0.5) else { return false }
         return a.min > 200
+    }
+
+    /// Other graphics on screen while this one plays, and where (measured from their renders), so two never sit on
+    /// top of each other.
+    static func neighbours(of id: String, project: Project, start: Double, duration: Double) -> String {
+        var lines: [String] = []
+        for (o, s0) in project.placedGraphics where o.id != id && o.status == .ready {
+            let a = max(start, s0), b = min(start + duration, s0 + o.duration)
+            guard b - a > 0.05, let m = o.movie, FileManager.default.fileExists(atPath: m) else { continue }
+            let seen = Motion.alphaTrack(m, fps: 10).filter { $0.area > 0 && $0.t >= a - s0 && $0.t <= b - s0 }
+            guard !seen.isEmpty else { continue }
+            let x0 = seen.map { $0.cx - $0.w / 2 }.min()!, x1 = seen.map { $0.cx + $0.w / 2 }.max()!
+            let y0 = seen.map { $0.cy - $0.h / 2 }.min()!, y1 = seen.map { $0.cy + $0.h / 2 }.max()!
+            lines.append(String(format: "- “%@” is on screen from %.2f s to %.2f s of this graphic, covering x %.0f–%.0f%%, y %.0f–%.0f%% of the frame (from the top left)%@.",
+                                o.label, a - start, b - start, x0 * 100, x1 * 100, y0 * 100, y1 * 100, o.fullFrame == true ? " — a full-screen card" : ""))
+        }
+        guard !lines.isEmpty else { return "" }
+        return "\n## Other graphics at the same time\nKeep clear of these areas while they are up (place this graphic elsewhere, or let it enter after they leave):\n" + lines.joined(separator: "\n") + "\n"
     }
 
     /// Measures graphics made before full-screen cards were recognised; nil when nothing changed.

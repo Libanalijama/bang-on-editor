@@ -732,7 +732,7 @@ public enum EditAgent {
                 }
                 var len = o.seconds ?? 4
                 if o.seconds == nil, r.count > 1, let t1 = p.wordEnd(asset: last.assetId, start: last.word.start, end: last.word.end) {
-                    len = max(1.5, t1 - t0 + 0.4)
+                    len = max(1.5, t1 - t0 + 1.2)   // the last thing to land holds about a second before it leaves
                 }
                 len = max(0.5, min(60, len, p.duration - t0))
                 let label = o.label.flatMap { $0.isEmpty ? nil : $0 } ?? String(brief.prefix(40))

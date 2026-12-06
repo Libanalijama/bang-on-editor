@@ -331,6 +331,17 @@ Added:
   layouts, unlike the rejected first Stage 6). Delete the folder to turn it off.
 - **Subtitles step aside under full-screen graphics.** Each render is measured; an opaque card hides or trims the
   cues under it, in the preview, the burn-in and the .srt. Older projects are measured when opened or exported.
+- **Shotcraft motion cards** (Apache-2.0, 124 tuned recipes and a rulebook from real client rework), installed to
+  `~/Library/Application Support/BangOnEditor/Shotcraft` by make-app.sh (source: SHOTCRAFT_SRC, default the copy in
+  hypercut-studio/data/shotcraft; kept out of this repo). Each new graphic gets the 3 closest cards with their demos,
+  the full card list and the rulebook. The designer ports the motion recipe to GSAP. House rules win (no bounce),
+  and no Shotcraft branding.
+- **The house library only takes graphics that made it into an export**, so redone or deleted ones never become
+  starting points.
+- **Graphics no longer collide or leave too soon.** The designer is told where the other graphics on screen at the
+  same time sit (measured from their renders), and a graphic now runs 1.2 s past its last word, so the final beat
+  holds about a second. Test: `Projects/beta-app/app3.mov`, "Teach vs build" at 33.4 s, designed in 160 s from
+  Shotcraft cards. It clears the Kiran tag, and BUILD IT holds.
 - **Export fix:** the last stretch of the edit now runs to the composition's true end. A 0.7 ms gap there made
   beta-app fail with -11841.
 
