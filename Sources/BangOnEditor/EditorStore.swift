@@ -378,6 +378,10 @@ final class EditorStore: ObservableObject {
         undoStack = ProjectFiles.loadUndo(path: path); redoStack = []
         chat = EditAgent.loadHistory(projectDir: dir)
         DispatchQueue.main.async { self.makeProxies() }
+        // Older graphics: find the full-screen cards so subtitles step aside under them.
+        Task { @MainActor in
+            if let q = await GraphicStudio.measureFullFrames(p), self.projectFile == path { self.project = q; self.save() }
+        }
         // Designs that were running when the app last quit carry on.
         let unfinished = p.graphics.filter { $0.isBusy }.map(\.id)
         if !unfinished.isEmpty { DispatchQueue.main.async { self.runGraphicJobs(unfinished) } }

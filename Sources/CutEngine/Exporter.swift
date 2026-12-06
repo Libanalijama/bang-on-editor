@@ -239,7 +239,11 @@ public enum CompositionBuilder {
         }
         // Edges snapped to the composition's own ticks: two edges a hair apart would otherwise leave a
         // skipped sliver, a gap AVFoundation refuses ("The video could not be composed", -11841).
-        let cuts = Set(edges.filter { $0 >= 0 && $0 <= total }.map { ($0 * 600).rounded() / 600 }).sorted()
+        var cuts = Set(edges.filter { $0 >= 0 && $0 <= total }.map { ($0 * 600).rounded() / 600 }).sorted()
+        // The last stretch runs to the composition's real end: tracks inserted at their own timescale can end a
+        // fraction of a tick past the snapped total, and an uncovered sliver at the end fails the same way.
+        let end = max(total, comp.duration.seconds)
+        if let last = cuts.last, last < end { if end - last < 1.0 / 600 { cuts[cuts.count - 1] = end } else { cuts.append(end) } }
         var instructions: [AVMutableVideoCompositionInstruction] = []
         // The editor's own compositor grades the footage and burns in subtitles; otherwise AVFoundation's.
         let moves = project.placedTransitions.filter { Transition.kinds.contains($0.transition.kind) }
@@ -259,7 +263,7 @@ public enum CompositionBuilder {
                 g.transitions = moves.filter { $0.at + $0.duration / 2 > a && $0.at - $0.duration / 2 < b }
                 ins = g
             } else { ins = AVMutableVideoCompositionInstruction() }
-            ins.timeRange = CMTimeRange(start: ct(a), end: ct(b))
+            ins.timeRange = CMTimeRange(start: ct(a), end: b >= end ? CMTimeMaximum(ct(b), comp.duration) : ct(b))
             ins.layerInstructions = here.map { l in
                 let li = AVMutableVideoCompositionLayerInstruction(assetTrack: l.track)
                 // Punch-ins zoom the story picture only (not B-roll or graphics).

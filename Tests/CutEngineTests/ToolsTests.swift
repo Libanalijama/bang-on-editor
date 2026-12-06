@@ -98,3 +98,24 @@ final class ToolsTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: g + "/assets/founder.mp4"))
     }
 }
+
+final class LibraryTests: XCTestCase {
+    func testLibrarySavesSourceAndPicksByWords() throws {
+        let fm = FileManager.default
+        let tmp = NSTemporaryDirectory() + "boe-lib-\(UUID().uuidString)"
+        let dir = tmp + "/g", root = tmp + "/lib"
+        try fm.createDirectory(atPath: dir + "/renders", withIntermediateDirectories: true)
+        try "<html>quote</html>".write(toFile: dir + "/index.html", atomically: true, encoding: .utf8)
+        try "x".write(toFile: dir + "/renders/v1.mov", atomically: true, encoding: .utf8)
+        var g = Graphic(id: "abc123456", label: "Quote bar", brief: "A white quote bar with the line in serif", anchorAsset: "a", anchorSource: 0, duration: 2)
+        g.fullFrame = false
+        GraphicLibrary.save(dir: dir, graphic: g, root: root)
+        let saved = try fm.contentsOfDirectory(atPath: root)
+        XCTAssertEqual(saved.count, 1)
+        XCTAssertTrue(fm.fileExists(atPath: root + "/" + saved[0] + "/index.html"))
+        XCTAssertFalse(fm.fileExists(atPath: root + "/" + saved[0] + "/renders"))
+        XCTAssertEqual(GraphicLibrary.pick(for: "a quote from the review", root: root).count, 1)
+        XCTAssertEqual(GraphicLibrary.pick(for: "a spinning globe", root: root).count, 0)
+        try? fm.removeItem(atPath: tmp)
+    }
+}

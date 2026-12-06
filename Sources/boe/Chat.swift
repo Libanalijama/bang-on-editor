@@ -220,9 +220,10 @@ func runChat(_ args: [String]) {
         }
         // Renders the edit (movie + OTIO) to check what the timeline really plays.
         let sema = DispatchSemaphore(value: 0)
-        let proj = project
+        let proj0 = project
         Task {
             do {
+                let proj = await GraphicStudio.measureFullFrames(proj0) ?? proj0
                 let cues = Captions.subtitleCues(proj, analyses)
                 let note = try await Exporter.exportMovie(proj, to: out, preset: .h264High, speech: Sound.speech(proj, analyses), subtitles: cues) { _ in }
                 let stem = (out as NSString).deletingPathExtension

@@ -39,6 +39,8 @@ public struct Graphic: Codable, Equatable, Identifiable {
     public var needsRender: Bool?
     /// Video or picture files the graphic shows inside it (a split screen of stock clips): copied into its assets.
     public var files: [String]?
+    /// It covers the whole picture (measured on the render): subtitles step aside while it is up.
+    public var fullFrame: Bool?
 
     public struct Nudge: Codable, Equatable {
         /// Shares of the frame (+ right, + down) and size (1 = as designed).
@@ -195,6 +197,14 @@ public enum GraphicStudio {
         }
         try brief(g, project: project, size: size, duration: dur, speech: speech).write(toFile: dir + "/brief.md", atomically: true, encoding: .utf8)
         try reviewScript(size: size, duration: dur).write(toFile: dir + "/review.sh", atomically: true, encoding: .utf8)
+        // A first design starts from the house library when an earlier graphic fits (quicker, and keeps the style).
+        if g.version == 0, g.pending == nil {
+            let picks = GraphicLibrary.copy(GraphicLibrary.pick(for: g.label + " " + g.brief), into: dir + "/reference/library")
+            if !picks.isEmpty, let h = FileHandle(forWritingAtPath: dir + "/brief.md") {
+                h.seekToEndOfFile()
+                h.write(Data(GraphicLibrary.note(picks).utf8)); try? h.close()
+            }
+        }
 
         // 3. The design agent.
         g.status = .designing
@@ -235,6 +245,7 @@ public enum GraphicStudio {
         }
         progress("Compressing")
         await lighten(movie)
+        g.fullFrame = await isFullFrame(movie)
 
         // 6. Keep this version.
         _ = try run(git, ["add", "-A"], cwd: dir)
@@ -250,6 +261,7 @@ public enum GraphicStudio {
         g.status = .ready
         g.message = note + (check.status == 0 ? "" : " (HyperFrames check still has warnings)")
         g.speechKey = speechKey(project, analyses, from: start, duration: dur)
+        GraphicLibrary.save(dir: dir, graphic: g)
         return g
     }
 
@@ -303,6 +315,7 @@ public enum GraphicStudio {
         let movie = dir + "/renders/v\(version).mov"
         try render(npx, dir: dir, to: movie, duration: g.duration)
         await lighten(movie)
+        g.fullFrame = await isFullFrame(movie)
         _ = try run(git, ["add", "-A"], cwd: dir)
         _ = try run(git, ["-c", "user.name=Bang On Editor", "-c", "user.email=editor@localhost", "commit", "-q", "--allow-empty", "-m", "v\(version): changed by hand"], cwd: dir)
         _ = try run(git, ["tag", "-f", "v\(version)"], cwd: dir)
@@ -683,21 +696,39 @@ public enum GraphicStudio {
     }
 
     /// True when a movie decodes with real transparency where the reference has it (checked at its busiest frame).
-    static func hasAlpha(_ path: String, reference: String) async -> Bool {
-        func alphaStats(_ p: String, at t: Double) async -> (min: UInt8, max: UInt8)? {
-            let gen = AVAssetImageGenerator(asset: AVURLAsset(url: URL(fileURLWithPath: p)))
-            gen.requestedTimeToleranceBefore = .zero; gen.requestedTimeToleranceAfter = .zero
-            guard let img = try? await gen.image(at: CMTime(seconds: t, preferredTimescale: 600)).image else { return nil }
-            let w = 160, h = max(1, Int(Double(img.height) / Double(img.width) * 160))
-            var buf = [UInt8](repeating: 0, count: w * h * 4)
-            guard let ctx = CGContext(data: &buf, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
-                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-            ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
-            ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
-            var lo: UInt8 = 255, hi: UInt8 = 0
-            for i in stride(from: 3, to: buf.count, by: 4) { lo = min(lo, buf[i]); hi = max(hi, buf[i]) }
-            return (lo, hi)
+    static func alphaStats(_ p: String, at t: Double) async -> (min: UInt8, max: UInt8)? {
+        let gen = AVAssetImageGenerator(asset: AVURLAsset(url: URL(fileURLWithPath: p)))
+        gen.requestedTimeToleranceBefore = .zero; gen.requestedTimeToleranceAfter = .zero
+        guard let img = try? await gen.image(at: CMTime(seconds: t, preferredTimescale: 600)).image else { return nil }
+        let w = 160, h = max(1, Int(Double(img.height) / Double(img.width) * 160))
+        var buf = [UInt8](repeating: 0, count: w * h * 4)
+        guard let ctx = CGContext(data: &buf, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+        var lo: UInt8 = 255, hi: UInt8 = 0
+        for i in stride(from: 3, to: buf.count, by: 4) { lo = min(lo, buf[i]); hi = max(hi, buf[i]) }
+        return (lo, hi)
+    }
+
+    /// Opaque over the whole picture in the middle of the graphic: a full-screen card, not an overlay.
+    public static func isFullFrame(_ movie: String) async -> Bool {
+        let d = (try? await AVURLAsset(url: URL(fileURLWithPath: movie)).load(.duration).seconds) ?? 0
+        guard d > 0, let a = await alphaStats(movie, at: d * 0.5) else { return false }
+        return a.min > 200
+    }
+
+    /// Measures graphics made before full-screen cards were recognised; nil when nothing changed.
+    public static func measureFullFrames(_ p0: Project) async -> Project? {
+        var p = p0, changed = false
+        for i in p.graphics.indices where p.graphics[i].fullFrame == nil {
+            guard let m = p.graphics[i].movie, FileManager.default.fileExists(atPath: m) else { continue }
+            p.graphics[i].fullFrame = await isFullFrame(m); changed = true
         }
+        return changed ? p : nil
+    }
+
+    static func hasAlpha(_ path: String, reference: String) async -> Bool {
         let d = (try? await AVURLAsset(url: URL(fileURLWithPath: reference)).load(.duration).seconds) ?? 0
         for f in [0.5, 0.3, 0.7] {
             guard let r = await alphaStats(reference, at: d * f), r.max > 40 else { continue }   // something drawn here
@@ -779,4 +810,80 @@ public func runStreaming(_ tool: String, _ args: [String], stdin: String? = nil,
     lock.lock(); defer { lock.unlock() }
     if !buffer.isEmpty { onLine(String(decoding: buffer, as: UTF8.self)) }
     return ShellResult(status: p.terminationStatus, stdout: String(decoding: all, as: UTF8.self), stderr: String(decoding: errData, as: UTF8.self))
+}
+
+
+/// The house library of finished graphics (the "motion graphics library"): every graphic the designer finishes is
+/// kept as an editable template, and a new design starts from the closest ones instead of from nothing.
+public enum GraphicLibrary {
+    public static var folder: String { NSHomeDirectory() + "/Library/Application Support/BangOnEditor/Graphics Library" }
+
+    struct Meta: Codable { var label: String; var brief: String; var fullFrame: Bool? }
+
+    static func slug(_ s: String) -> String {
+        let w = s.lowercased().split { !$0.isLetter && !$0.isNumber }.prefix(6).joined(separator: "-")
+        return w.isEmpty ? "graphic" : w
+    }
+
+    /// Keeps the graphic's source (HTML, compositions, small assets), not its renders or the footage under it.
+    public static func save(dir: String, graphic g: Graphic, root: String = folder) {
+        let fm = FileManager.default
+        guard g.captions == false, fm.fileExists(atPath: dir + "/index.html") else { return }
+        let dest = root + "/" + slug(g.label) + "-" + String(g.id.suffix(6))
+        try? fm.removeItem(atPath: dest)
+        guard (try? fm.createDirectory(atPath: dest, withIntermediateDirectories: true)) != nil else { return }
+        for name in (try? fm.contentsOfDirectory(atPath: dir)) ?? [] {
+            if ["reference", "review", "renders", ".hyperframes", "node_modules", ".git", "review.sh", "brief.md"].contains(name) { continue }
+            let src = dir + "/" + name
+            if name == "assets" {
+                try? fm.createDirectory(atPath: dest + "/assets", withIntermediateDirectories: true)
+                for a in (try? fm.contentsOfDirectory(atPath: src)) ?? [] {
+                    let size = (try? fm.attributesOfItem(atPath: src + "/" + a)[.size] as? Int) ?? 0
+                    if size < 8_000_000 { try? fm.copyItem(atPath: src + "/" + a, toPath: dest + "/assets/" + a) }
+                }
+            } else { try? fm.copyItem(atPath: src, toPath: dest + "/" + name) }
+        }
+        if let d = try? JSONEncoder().encode(Meta(label: g.label, brief: g.brief, fullFrame: g.fullFrame)) {
+            try? d.write(to: URL(fileURLWithPath: dest + "/meta.json"))
+        }
+    }
+
+    /// The templates that share the most words with the brief (at most n; none that share nothing).
+    public static func pick(for brief: String, n: Int = 4, root: String = folder) -> [String] {
+        let fm = FileManager.default
+        func words(_ s: String) -> Set<String> { Set(s.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { $0.count > 3 }) }
+        let want = words(brief)
+        let scored: [(String, Int)] = ((try? fm.contentsOfDirectory(atPath: root)) ?? []).compactMap { name in
+            let path = root + "/" + name
+            guard let d = fm.contents(atPath: path + "/meta.json"), let m = try? JSONDecoder().decode(Meta.self, from: d) else { return nil }
+            let k = want.intersection(words(m.label + " " + m.brief)).count
+            return k > 0 ? (path, k) : nil
+        }
+        return scored.sorted { $0.1 > $1.1 || ($0.1 == $1.1 && $0.0 < $1.0) }.prefix(n).map(\.0)
+    }
+
+    /// Copies the picks next to the new design; returns their folder names.
+    @discardableResult
+    public static func copy(_ picks: [String], into dest: String) -> [String] {
+        let fm = FileManager.default
+        try? fm.removeItem(atPath: dest)
+        guard !picks.isEmpty, (try? fm.createDirectory(atPath: dest, withIntermediateDirectories: true)) != nil else { return [] }
+        return picks.compactMap { p in
+            let name = (p as NSString).lastPathComponent
+            return (try? fm.copyItem(atPath: p, toPath: dest + "/" + name)) != nil ? name : nil
+        }
+    }
+
+    static func note(_ names: [String]) -> String {
+        """
+
+        ## House library
+        reference/library/ holds finished graphics from earlier edits that the editor approved (\(names.joined(separator: ", "))), \
+        each with meta.json saying what it was for. They are optional starting points, never a fixed layout: the brief and the \
+        reference video's style always come first. If one already fits both, you may start from its files and change the words, \
+        colours, timing and size to fit (quicker, and keeps the finish). Otherwise design from scratch as usual. Never copy its \
+        old words or names into this graphic.
+
+        """
+    }
 }

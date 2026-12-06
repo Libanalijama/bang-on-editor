@@ -69,7 +69,17 @@ extension Captions {
     /// The cues for plain subtitles: the edit's words with the project's spelling fixes.
     public static func subtitleCues(_ p: Project, _ an: [String: MediaAnalysis]) -> [Cue] {
         let style = p.subtitles ?? Subtitles()
-        return cues(p, an, maxChars: style.maxChars).map { c in
+        // A full-screen graphic hides the picture: the subtitles step aside while it is up (trimmed around it).
+        let cards = p.placedGraphics.filter { $0.graphic.fullFrame == true && $0.graphic.movie != nil }.map { ($0.start, $0.start + $0.graphic.duration) }
+        let shown: [Cue] = cues(p, an, maxChars: style.maxChars).compactMap { c0 in
+            var c = c0
+            for (a, b) in cards where c.start < b && c.end > a {
+                if c.start >= a && c.end <= b { return nil }
+                if c.start < a { c.end = min(c.end, a) } else { c.start = max(c.start, b) }
+            }
+            return c.end - c.start >= 0.3 ? c : nil
+        }
+        return shown.map { c in
             let text = c.text.split(separator: " ").map { p.fixWord(String($0)) }.joined(separator: " ")
             return Cue(start: c.start, end: c.end, text: style.caps ? text.uppercased() : text)
         }

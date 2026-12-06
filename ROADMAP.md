@@ -320,6 +320,23 @@ made from scratch for each request, able to copy any creator's style. Rebuilt:
 3. Graphics quality needs several rounds of feedback.
 4. Everything so far ran on a 97-second clip; long shoots will surface speed and memory problems.
 
+### Stage 11: ideas from Nick Saraev's "AI Video Editing" course (2026-12-06)
+Checked the course against the app. Already here: retake and mistake cutting (FlubDetector), cut points at pauses,
+the AI choosing graphics and transitions over A-roll, and recreating a reference style (StyleAnalyzer moves).
+Added:
+- **House graphics library.** The course's core idea is to build a motion-graphics library once and reuse it. Every
+  finished graphic is now kept as editable source in `~/Library/Application Support/BangOnEditor/Graphics Library`
+  (seeded with the 5 graphics from the app-made edit). A new design gets the closest ones as optional starting
+  points. The designer still designs every graphic, and the brief and the reference style always come first (no fixed
+  layouts, unlike the rejected first Stage 6). Delete the folder to turn it off.
+- **Subtitles step aside under full-screen graphics.** Each render is measured; an opaque card hides or trims the
+  cues under it, in the preview, the burn-in and the .srt. Older projects are measured when opened or exported.
+- **Export fix:** the last stretch of the edit now runs to the composition's true end. A 0.7 ms gap there made
+  beta-app fail with -11841.
+
+Not taken: the course's "generate dozens of style options and pick" loop (it costs a design per option, and usage
+is tight) and cloud rendering.
+
 ## Cost so far (Pro plan)
 | | Wall time | 5-hour window | Weekly |
 |---|---|---|---|
@@ -334,3 +351,4 @@ made from scratch for each request, able to copy any creator's style. Rebuilt:
 | Stage 7 (sound and captions) | ~14 min | 9% (6→15%) | 1% (28→29%) |
 | Stages 8+9 (style, zooms, scale, acceptance edit) | ~4 h 27 min (06:12–10:39 UTC; most of it unattended renders) | crossed a window reset (19%→reset, then 0→29%) | 9% (30→39%) |
 | Stage 10 (finishing) | ~1 h 15 min (10:45–12:00 UTC) | 56% (29→85%) | 8% (39→47%) |
+| Stage 11 (course review, library, subtitles) | ~45 min | see report | see report |
