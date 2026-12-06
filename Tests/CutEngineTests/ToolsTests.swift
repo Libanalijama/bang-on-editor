@@ -119,3 +119,15 @@ final class LibraryTests: XCTestCase {
         try? fm.removeItem(atPath: tmp)
     }
 }
+
+final class ShotcraftTests: XCTestCase {
+    func testPicksCardsAndWritesBriefSection() throws {
+        guard !Shotcraft.cards().isEmpty else { throw XCTSkip("Shotcraft not installed") }
+        let ref = NSTemporaryDirectory() + "boe-sc-\(UUID().uuidString)"
+        let note = Shotcraft.prepare(for: "A typewriter title that reveals the words with a marker underline", into: ref)
+        XCTAssertTrue(note.contains("Shotcraft motion cards"))
+        XCTAssertFalse(Shotcraft.pick(for: "typewriter title reveal").isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ref + "/shotcraft/aesthetic-rules.md"))
+        try? FileManager.default.removeItem(atPath: ref)
+    }
+}

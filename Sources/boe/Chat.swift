@@ -226,6 +226,7 @@ func runChat(_ args: [String]) {
                 let proj = await GraphicStudio.measureFullFrames(proj0) ?? proj0
                 let cues = Captions.subtitleCues(proj, analyses)
                 let note = try await Exporter.exportMovie(proj, to: out, preset: .h264High, speech: Sound.speech(proj, analyses), subtitles: cues) { _ in }
+                GraphicLibrary.keep(proj, projectDir: dir)
                 let stem = (out as NSString).deletingPathExtension
                 try Exporter.writeOTIO(proj, to: stem + ".otio")
                 try PremiereXML.write(proj, to: stem + ".xml")

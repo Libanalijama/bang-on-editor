@@ -200,9 +200,11 @@ public enum GraphicStudio {
         // A first design starts from the house library when an earlier graphic fits (quicker, and keeps the style).
         if g.version == 0, g.pending == nil {
             let picks = GraphicLibrary.copy(GraphicLibrary.pick(for: g.label + " " + g.brief), into: dir + "/reference/library")
-            if !picks.isEmpty, let h = FileHandle(forWritingAtPath: dir + "/brief.md") {
+            var extra = picks.isEmpty ? "" : GraphicLibrary.note(picks)
+            extra += Shotcraft.prepare(for: g.label + " " + g.brief, into: dir + "/reference")
+            if !extra.isEmpty, let h = FileHandle(forWritingAtPath: dir + "/brief.md") {
                 h.seekToEndOfFile()
-                h.write(Data(GraphicLibrary.note(picks).utf8)); try? h.close()
+                h.write(Data(extra.utf8)); try? h.close()
             }
         }
 
@@ -261,7 +263,6 @@ public enum GraphicStudio {
         g.status = .ready
         g.message = note + (check.status == 0 ? "" : " (HyperFrames check still has warnings)")
         g.speechKey = speechKey(project, analyses, from: start, duration: dur)
-        GraphicLibrary.save(dir: dir, graphic: g)
         return g
     }
 
@@ -433,7 +434,7 @@ public enum GraphicStudio {
         let prompt = """
         You are the motion designer inside Bang On Editor, a video editor. Read brief.md in this folder first: it \
         says what to make, how long, at what size, what is being said underneath and when, and the house style.
-        \(task.map { "\nTHE EDITOR NOW ASKS FOR THIS CHANGE to the existing graphic (keep everything else as it is):\n\($0)\n" } ?? "\nMake it from scratch: design it yourself for this moment; no stock template look.\n")
+        \(task.map { "\nTHE EDITOR NOW ASKS FOR THIS CHANGE to the existing graphic (keep everything else as it is):\n\($0)\n" } ?? "\nMake it from scratch: design it yourself for this moment (the motion recipes brief.md points to are fine to follow); no generic stock-template look.\n")
         Build it as a HyperFrames composition in this folder (index.html; sub-compositions and registry blocks are fine). \
         Use the /hyperframes skill for the contract and the work loop, its overlays and motion references, and \
         /hyperframes-registry before hand-building a named effect. Run every CLI command as `npx --yes \(hyperframes) …`.
@@ -825,6 +826,14 @@ public enum GraphicLibrary {
         return w.isEmpty ? "graphic" : w
     }
 
+    /// The graphics the editor kept in an exported edit go into the library (a graphic that was redone or
+    /// deleted never got that far, so the library only grows with work that made the cut).
+    public static func keep(_ p: Project, projectDir: String) {
+        for g in p.graphics where g.status == .ready && g.movie != nil && g.captions == false {
+            save(dir: GraphicStudio.folder(projectDir, g.id), graphic: g)
+        }
+    }
+
     /// Keeps the graphic's source (HTML, compositions, small assets), not its renders or the footage under it.
     public static func save(dir: String, graphic g: Graphic, root: String = folder) {
         let fm = FileManager.default
@@ -883,6 +892,70 @@ public enum GraphicLibrary {
         reference video's style always come first. If one already fits both, you may start from its files and change the words, \
         colours, timing and size to fit (quicker, and keeps the finish). Otherwise design from scratch as usual. Never copy its \
         old words or names into this graphic.
+
+        """
+    }
+}
+
+
+/// Shotcraft (Apache-2.0): 124 tuned motion "shot cards" (opening, typography, transitions, data, UI entrances,
+/// camera, effects, outros), each a recipe with timing, easing and known pitfalls plus a Remotion reference demo,
+/// and a rulebook distilled from real client rework. The designer reads the closest cards and ports their motion.
+public enum Shotcraft {
+    public static var folder: String { NSHomeDirectory() + "/Library/Application Support/BangOnEditor/Shotcraft" }
+
+    public struct Card: Decodable { public var id: String; public var title: String; public var category: String; public var tags: [String]?; public var summary: String? }
+    struct Catalog: Decodable { var cards: [Card] }
+
+    public static func cards(root: String = folder) -> [Card] {
+        guard let d = FileManager.default.contents(atPath: root + "/catalog.json"), let c = try? JSONDecoder().decode(Catalog.self, from: d) else { return [] }
+        return c.cards
+    }
+
+    /// The cards sharing the most words with the brief (title and tags count double).
+    public static func pick(for brief: String, n: Int = 3, root: String = folder) -> [Card] {
+        func words(_ s: String) -> Set<String> {
+            Set(s.lowercased().split { !$0.isLetter && !$0.isNumber }.map { w in w.hasSuffix("s") && w.count > 4 ? String(w.dropLast()) : String(w) }.filter { $0.count > 3 })
+        }
+        let want = words(brief)
+        let scored = cards(root: root).map { c -> (Card, Int) in
+            let head = words(c.title + " " + (c.tags ?? []).joined(separator: " ") + " " + c.id.replacingOccurrences(of: "-", with: " "))
+            return (c, 2 * want.intersection(head).count + want.intersection(words(c.summary ?? "")).count)
+        }.filter { $0.1 > 0 }
+        return scored.sorted { $0.1 > $1.1 || ($0.1 == $1.1 && $0.0.id < $1.0.id) }.prefix(n).map(\.0)
+    }
+
+    /// Copies the picked cards (and their demos), the full card list and the rulebook next to the design;
+    /// returns the brief section that tells the designer how to use them ("" when Shotcraft isn't installed).
+    public static func prepare(for brief: String, into reference: String, root: String = folder) -> String {
+        let fm = FileManager.default
+        let all = cards(root: root)
+        guard !all.isEmpty else { return "" }
+        let dest = reference + "/shotcraft"
+        try? fm.removeItem(atPath: dest)
+        try? fm.createDirectory(atPath: dest + "/cards", withIntermediateDirectories: true)
+        try? fm.copyItem(atPath: root + "/aesthetic-rules.md", toPath: dest + "/aesthetic-rules.md")
+        let list = all.map { "- \($0.category)/\($0.id): \($0.title)" + (($0.summary).map { " — " + String($0.prefix(140)) } ?? "") }.joined(separator: "\n")
+        try? list.write(toFile: dest + "/catalog.md", atomically: true, encoding: .utf8)
+        let picks = pick(for: brief, root: root)
+        for c in picks {
+            try? fm.copyItem(atPath: root + "/shots/\(c.category)/\(c.id).md", toPath: dest + "/cards/\(c.id).md")
+            if fm.fileExists(atPath: root + "/demos/\(c.category)/\(c.id)") {
+                try? fm.copyItem(atPath: root + "/demos/\(c.category)/\(c.id)", toPath: dest + "/cards/\(c.id)-demo")
+            }
+        }
+        return """
+
+        ## Shotcraft motion cards (to keep the finish high)
+        reference/shotcraft/ holds tuned motion recipes. cards/ has the closest ones to this brief \
+        (\(picks.isEmpty ? "none matched by name" : picks.map(\.id).joined(separator: ", "))): each card gives the intent, the exact timing, easing and \
+        staggers, a parameter table and known pitfalls, with a Remotion demo beside it (React, 30 fps, 1920×1080: port the \
+        motion to GSAP in HyperFrames, never paste React). catalog.md lists all \(all.count) cards; any other card is at \
+        \(root)/shots/<category>/<id>.md with its demo in \(root)/demos/<category>/<id>/. If a card fits this moment, follow \
+        its recipe for the motion and adapt the look to the brief and the reference; if none fits, design from scratch. \
+        Check the result against aesthetic-rules.md (key information holds still ≥1 s before it leaves; no linear motion; \
+        no camera-level shake). The house rules still win: smooth eases with no bounce or overshoot, and never show the \
+        Shotcraft logo, wordmark, name or its placeholder copy.
 
         """
     }

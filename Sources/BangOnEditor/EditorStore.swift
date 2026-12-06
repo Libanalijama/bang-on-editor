@@ -1402,6 +1402,7 @@ final class EditorStore: ObservableObject {
                 // A captions file beside the movie, for YouTube or any player.
                 let srt = url.deletingPathExtension().appendingPathExtension("srt")
                 try? Captions.srt(cues).write(to: srt, atomically: true, encoding: .utf8)
+                if let dir = self.projectDir { GraphicLibrary.keep(p, projectDir: dir) }
                 status = String(format: "Exported %@ (+ captions .srt) in %.0fs", url.lastPathComponent, Date().timeIntervalSince(started))
                     + (note.map { " — " + $0 } ?? "")
                 NSWorkspace.shared.activateFileViewerSelecting([url])

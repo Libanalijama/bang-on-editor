@@ -35,5 +35,11 @@ PLIST
 # The editor's own one-shot sound effects, where the sound library looks for them.
 SOUNDS="$HOME/Library/Application Support/BangOnEditor/Sounds"
 mkdir -p "$SOUNDS" && rsync -a --exclude '._*' "$ROOT/Sounds/" "$SOUNDS/"
+# Shotcraft motion cards (Apache-2.0), when a copy is on this Mac: SHOTCRAFT_SRC overrides where to find it.
+SHOTCRAFT_SRC="${SHOTCRAFT_SRC:-$HOME/Documents/Codex/2026-12-03/i-x20/work/github-hypercut-studio/data/shotcraft}"
+if [ -f "$SHOTCRAFT_SRC/catalog.json" ]; then
+  mkdir -p "$HOME/Library/Application Support/BangOnEditor/Shotcraft"
+  rsync -a --exclude '._*' --exclude '_legacy' "$SHOTCRAFT_SRC/" "$HOME/Library/Application Support/BangOnEditor/Shotcraft/"
+fi
 codesign --force --sign - "$APP" >/dev/null
 echo "$APP"
