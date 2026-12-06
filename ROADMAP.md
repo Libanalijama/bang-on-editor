@@ -362,4 +362,4 @@ is tight) and cloud rendering.
 | Stage 7 (sound and captions) | ~14 min | 9% (6→15%) | 1% (28→29%) |
 | Stages 8+9 (style, zooms, scale, acceptance edit) | ~4 h 27 min (06:12–10:39 UTC; most of it unattended renders) | crossed a window reset (19%→reset, then 0→29%) | 9% (30→39%) |
 | Stage 10 (finishing) | ~1 h 15 min (10:45–12:00 UTC) | 56% (29→85%) | 8% (39→47%) |
-| Stage 11 (course review, library, subtitles) | ~45 min | ended at 48% | ended at 69% |
+| Stage 11 (course review, library, Shotcraft, subtitles, test graphic) | ~1 h 30 min | window reset midway, 8% after | 69→70% |
