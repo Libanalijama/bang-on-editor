@@ -384,10 +384,11 @@ What the test caught and fixed in the software:
   snapped to the nearest pause even past another word. They now stay between the two words (regression test).
 - **Back-to-back cards made the speaker box grow and shrink between them.** Touching cards now share one box.
 - **The CLI didn't describe B-roll** the way the app's import does, and took only one `--add-broll`. Both fixed.
-- **Reference matching added 18 punch-ins** to a reference that uses none. Its zoom rule treats screen-recording
-  cuts as a reason to zoom. Overridden by hand this time; still to fix in StyleMatch.
-- **Reference matching replaced the house graphics brief** with the reference's screen-recording look. Overridden
-  by hand this time; still to fix.
+- **Reference matching added 18 punch-ins** to a reference that uses none, because it read short shots (cuts to
+  screens) as a reason to zoom. Fixed: it zooms only when the reference itself zooms; your zooms are kept otherwise.
+- **Reference matching replaced the house style** with the reference's look. Fixed: the reference's look becomes
+  the style only when there is none (or the old one came from an earlier reference). With a house style of your
+  own, the designer is told your style wins and to take only restraint and pacing from the reference.
 
 The source video already has a dark chart burned in at 13–19 s. The second card now covers it.
 

@@ -192,3 +192,34 @@ final class RemovalSpanTests: XCTestCase {
         XCTAssertLessThanOrEqual(s.end, 21.36, "“and” must stay")
     }
 }
+
+final class StyleMatchTests: XCTestCase {
+    func ref(zooms: Bool) -> ReferenceStyle {
+        var r = ReferenceStyle(path: "/tmp/ref.mp4", analysedSeconds: 360, cutsPerMinute: 30, medianShot: 2.3, shortShot: 0.9, longShot: 12)
+        r.summary = "A screen-share tutorial"; r.graphics = "Hand-drawn whiteboards"; r.punchIns = zooms; r.punchZoom = 1.1
+        return r
+    }
+
+    func testNoZoomsAddedWhenTheReferenceHasNone() {
+        var p = Project(name: "t", media: [], clips: [], removed: [], pacing: .tight)
+        p.punches = [Punch(assetId: "a", source: 6, zoom: 1.06)]
+        _ = StyleMatch.apply(ref(zooms: false), to: &p, [:])
+        XCTAssertEqual(p.punches.count, 1, "the editor's own zooms stay; short reference shots don't add zooms")
+    }
+
+    func testOwnHouseStyleIsKept() {
+        var p = Project(name: "t", media: [], clips: [], removed: [], pacing: .tight)
+        p.brand.style = "Paper cards, one orange accent"
+        _ = StyleMatch.apply(ref(zooms: false), to: &p, [:])
+        XCTAssertEqual(p.brand.style, "Paper cards, one orange accent")
+    }
+
+    func testReferenceLookFillsAnEmptyOrEarlierReferenceStyle() {
+        var p = Project(name: "t", media: [], clips: [], removed: [], pacing: .tight)
+        _ = StyleMatch.apply(ref(zooms: false), to: &p, [:])
+        XCTAssertTrue(p.brand.isFromReference)
+        var r2 = ref(zooms: false); r2.path = "/tmp/other.mp4"
+        _ = StyleMatch.apply(r2, to: &p, [:])
+        XCTAssertTrue(p.brand.style.contains("other.mp4"), "a later reference replaces an earlier reference's look")
+    }
+}

@@ -391,15 +391,22 @@ public enum StyleMatch {
         } else {
             notes.append("Couldn't measure the reference's pauses (music under the voice); kept your pacing")
         }
-        // Punch-ins when the reference uses them, or when its shots are much shorter than ours.
-        let ours = StyleAnalyzer.percentile(p.clips.map(\.duration), 0.5) ?? p.duration
-        if ref.punchIns || ref.medianShot < ours * 0.6 {
+        // Punch-ins only when the reference itself zooms. Short shots alone are no reason: they usually come from
+        // cuts to other angles, screens or B-roll, and zooming a talking head to imitate them makes it jumpy.
+        if ref.punchIns {
             let every = max(1.2, ref.medianShot * 1.1)
-            p.punches = Punches.plan(p, an, every: every, zoom: ref.punchIns ? ref.punchZoom : 1.15)
-            notes.append(String(format: "%d punch-in zooms (about every %.1f s, %.0f%%)", p.punches.count, every, ((ref.punchIns ? ref.punchZoom : 1.15) - 1) * 100))
+            p.punches = Punches.plan(p, an, every: every, zoom: ref.punchZoom)
+            notes.append(String(format: "%d punch-in zooms like the reference's (about every %.1f s, %.0f%%)", p.punches.count, every, (ref.punchZoom - 1) * 100))
+        } else {
+            notes.append("The reference doesn't zoom, so your punch-ins are left as they are" + (p.punches.isEmpty ? " (none)" : " (\(p.punches.count))"))
         }
-        p.brand.style = ref.designBrief
-        notes.append("New graphics and captions will follow the reference's look")
+        // The reference's look becomes the house style only when there isn't one of the editor's own.
+        if p.brand.style.isEmpty || p.brand.isFromReference {
+            p.brand.style = ref.designBrief
+            notes.append("New graphics and captions will follow the reference's look")
+        } else {
+            notes.append("Kept your house style for graphics; the reference guides pacing and how much goes on screen")
+        }
         if !ref.music.isEmpty { notes.append("Music in the reference: \(ref.music)") }
         return notes
     }

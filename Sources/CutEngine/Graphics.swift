@@ -69,6 +69,8 @@ public struct Brand: Codable, Equatable {
     public var logo: String?
     public init() {}
     public var isEmpty: Bool { font.isEmpty && colors.isEmpty && style.isEmpty && logo == nil }
+    /// True when the style notes were written by matching a reference video, not by the editor.
+    public var isFromReference: Bool { style.hasPrefix("Match the style of the reference video") }
     public var summary: String {
         var s: [String] = []
         if !font.isEmpty { s.append("font \(font)") }
@@ -567,10 +569,22 @@ public enum GraphicStudio {
 
             ## Reference video to match
             reference/style-1.jpg … style-\(r.frames.count).jpg are frames of "\(r.name)", the video the editor wants this \
-            to look like. Study its captions and graphics closely (typeface weight, case, outline, colours, sizes, \
-            placement, how busy it is) and match that style, unless the brief asks for something else.
-            \(r.designBrief)
+            to look like.
             """
+            if p.brand.isEmpty || p.brand.isFromReference {
+                s += """
+                 Study its captions and graphics closely (typeface weight, case, outline, colours, sizes, \
+                placement, how busy it is) and match that style, unless the brief asks for something else.
+                \(r.designBrief)
+                """
+            } else {
+                s += """
+                 The editor has their own house style (above): it wins wherever the two differ. Take from the \
+                reference only its restraint, pacing and how much is on screen at once; don't copy its fonts, colours, \
+                textures or kinds of graphic.
+                Reference look, for context: \(r.summary.prefix(400))
+                """
+            }
             if let ents = r.entrances, !ents.isEmpty {
                 s += "\n\nHow its on-screen text moves (measured at 30 fps; strips in reference/motion-N.jpg):\n"
                     + ents.enumerated().map { "- motion-\($0.offset + 1): " + $0.element.summary }.joined(separator: "\n")
