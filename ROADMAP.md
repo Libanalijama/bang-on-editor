@@ -392,6 +392,12 @@ What the test caught and fixed in the software:
 
 The source video already has a dark chart burned in at 13–19 s. The second card now covers it.
 
+**Preview fix (found by the owner in the app):** the in-app preview never showed the speaker box, clip effects,
+the colour grade or the whip/glitch/dip transitions; only exports did. AVPlayerItem copies its video composition,
+and the copy turned the custom instruction subclass back into a plain one. `GradedInstruction` is now its own
+instruction class, which AVFoundation passes through untouched (test: PlayerCopyTests). Exports render the same
+pixels as before. Also fixed: the inspector's Length showed 0.0 s, and the toolbar's "Tool" label stacked vertically.
+
 ## Cost so far (Pro plan)
 | | Wall time | 5-hour window | Weekly |
 |---|---|---|---|

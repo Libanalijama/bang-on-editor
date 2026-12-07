@@ -254,7 +254,7 @@ public enum CompositionBuilder {
         // fraction of a tick past the snapped total, and an uncovered sliver at the end fails the same way.
         let end = max(total, comp.duration.seconds)
         if let last = cuts.last, last < end { if end - last < 1.0 / 600 { cuts[cuts.count - 1] = end } else { cuts.append(end) } }
-        var instructions: [AVMutableVideoCompositionInstruction] = []
+        var instructions: [AVVideoCompositionInstructionProtocol] = []
         // The editor's own compositor grades the footage and burns in subtitles; otherwise AVFoundation's.
         let moves = project.placedTransitions.filter { Transition.kinds.contains($0.transition.kind) }
             .map { (at: $0.at, kind: $0.transition.kind, duration: $0.transition.duration) }
@@ -267,38 +267,44 @@ public enum CompositionBuilder {
             let mid = (a + b) / 2
             let here = layers.filter { $0.from <= mid && $0.to > mid }
                 .sorted { x, y in x.z != y.z ? x.z > y.z : x.from < y.from }   // top first, then the earlier (outgoing) shot
-            let ins: AVMutableVideoCompositionInstruction
+            let range = CMTimeRange(start: ct(a), end: b >= end ? CMTimeMaximum(ct(b), comp.duration) : ct(b))
+            var g: GradedInstruction?
             if grading {
-                let g = GradedInstruction()
-                g.grade = project.grade
-                g.burn = burn
-                if project.grade.isActive { for l in here where l.z == 0 { if let id = l.asset { g.graded[l.track.trackID] = id } } }
-                for l in here { if let fx = l.effect { g.effects[l.track.trackID] = fx } }
-                g.transitions = moves.filter { $0.at + $0.duration / 2 > a && $0.at - $0.duration / 2 < b }
+                let gi = GradedInstruction(); g = gi
+                gi.grade = project.grade
+                gi.burn = burn
+                if project.grade.isActive { for l in here where l.z == 0 { if let id = l.asset { gi.graded[l.track.trackID] = id } } }
+                for l in here { if let fx = l.effect { gi.effects[l.track.trackID] = fx } }
+                gi.transitions = moves.filter { $0.at + $0.duration / 2 > a && $0.at - $0.duration / 2 < b }
                 if let w = cards.first(where: { $0.from <= mid && $0.to > mid }) {
-                    g.pipTracks = Set(here.filter { !$0.top }.map { $0.track.trackID }); g.pipFrom = w.from; g.pipTo = w.to
+                    gi.pipTracks = Set(here.filter { !$0.top }.map { $0.track.trackID }); gi.pipFrom = w.from; gi.pipTo = w.to
                 }
-                ins = g
-            } else { ins = AVMutableVideoCompositionInstruction() }
-            ins.timeRange = CMTimeRange(start: ct(a), end: b >= end ? CMTimeMaximum(ct(b), comp.duration) : ct(b))
-            ins.layerInstructions = here.map { l in
+            }
+            let lis: [AVVideoCompositionLayerInstruction] = here.map { l in
                 let li = AVMutableVideoCompositionLayerInstruction(assetTrack: l.track)
                 // Punch-ins zoom the story picture only (not B-roll or graphics).
                 if l.z == 0, !punches.isEmpty {
                     let z0 = project.zoom(at: a, punches), z1 = project.zoom(at: b - 1e-4, punches)
                     let t0 = l.tf.concatenating(Punches.transform(z0, renderSize: renderSize))
                     if abs(z0.0 - z1.0) > 1e-4 {
-                        li.setTransformRamp(fromStart: t0, toEnd: l.tf.concatenating(Punches.transform(z1, renderSize: renderSize)), timeRange: ins.timeRange)
+                        li.setTransformRamp(fromStart: t0, toEnd: l.tf.concatenating(Punches.transform(z1, renderSize: renderSize)), timeRange: range)
                     } else { li.setTransform(t0, at: ct(a)) }
                 } else { li.setTransform(l.tf, at: ct(a)) }
                 if !l.top, l.fadeOut > 0, here.filter({ !$0.top }).count > 1, l.to - l.fadeOut <= a + 1e-6 {
                     let s0 = l.to - l.fadeOut
                     let o0 = Float(1 - (a - s0) / l.fadeOut), o1 = Float(1 - (b - s0) / l.fadeOut)
-                    li.setOpacityRamp(fromStartOpacity: max(0, o0), toEndOpacity: max(0, o1), timeRange: ins.timeRange)
+                    li.setOpacityRamp(fromStartOpacity: max(0, o0), toEndOpacity: max(0, o1), timeRange: range)
                 }
                 return li
             }
-            instructions.append(ins)
+            if let g {
+                g.timeRange = range; g.layerInstructions = lis
+                instructions.append(g)
+            } else {
+                let ins = AVMutableVideoCompositionInstruction()
+                ins.timeRange = range; ins.layerInstructions = lis
+                instructions.append(ins)
+            }
         }
         let vc = AVMutableVideoComposition()
         vc.renderSize = renderSize

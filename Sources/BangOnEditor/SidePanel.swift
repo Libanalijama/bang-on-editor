@@ -350,11 +350,14 @@ struct FlowLayout: Layout {
 struct GraphicInspector: View {
     @ObservedObject var store: EditorStore
     @State private var change = ""
-    @State private var seconds: Double = 0
+    /// The length you set with the stepper; nil shows the graphic's own length.
+    @State private var edited: Double?
 
     var body: some View {
         if let g = store.selectedGraphic {
             let step = store.graphicSteps[g.id]
+            let seconds = edited ?? g.duration
+            let len = Binding(get: { edited ?? g.duration }, set: { edited = abs($0 - g.duration) > 0.05 ? $0 : nil })
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text(g.label).font(.headline).lineLimit(1)
@@ -393,7 +396,7 @@ struct GraphicInspector: View {
                     Button("Send", action: send).disabled(change.trimmingCharacters(in: .whitespaces).isEmpty || step != nil)
                 }
                 HStack {
-                    Stepper(String(format: "Length %.1f s", seconds), value: $seconds, in: 0.5...(g.captions ? 3600 : 60), step: 0.5)
+                    Stepper(String(format: "Length %.1f s", seconds), value: len, in: 0.5...(g.captions ? 3600 : 60), step: 0.5)
                     if abs(seconds - g.duration) > 0.05 {
                         Button("Retime") { store.reviseSelectedGraphic("", seconds: seconds) }.disabled(step != nil)
                     }
@@ -410,16 +413,15 @@ struct GraphicInspector: View {
             }
             .controlSize(.small)
             .padding(10)
-            .onAppear { seconds = g.duration }
-            .onChange(of: g.id) { _, _ in seconds = g.duration; change = "" }
-            .onChange(of: g.duration) { _, d in seconds = d }
+            .onChange(of: g.id) { _, _ in edited = nil; change = "" }
+            .onChange(of: g.duration) { _, _ in edited = nil }
         }
     }
 
     func send() {
         let c = change.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !c.isEmpty else { return }
-        store.reviseSelectedGraphic(c, seconds: abs(seconds - (store.selectedGraphic?.duration ?? seconds)) > 0.05 ? seconds : nil)
+        store.reviseSelectedGraphic(c, seconds: edited)
         change = ""
     }
 }

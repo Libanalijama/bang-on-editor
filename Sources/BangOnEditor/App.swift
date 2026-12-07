@@ -288,7 +288,7 @@ struct ContentView: View {
                 .pickerStyle(.segmented)
                 .frame(width: 230)
                 .help("How much of each pause to keep")
-                Picker("Tool", selection: $store.tool) {
+                Picker("", selection: $store.tool) {
                     Image(systemName: "cursorarrow").help("Selection tool (V)").tag(EditTool.select)
                     Image(systemName: "scissors").help("Razor tool (C)").tag(EditTool.razor)
                 }

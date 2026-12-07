@@ -223,3 +223,29 @@ final class StyleMatchTests: XCTestCase {
         XCTAssertTrue(p.brand.style.contains("other.mp4"), "a later reference replaces an earlier reference's look")
     }
 }
+
+final class PlayerCopyTests: XCTestCase {
+    /// AVPlayerItem copies its video composition; the speaker box, effects and grade must survive the copy,
+    /// or the preview shows plain footage while the export is right.
+    func testInstructionsSurviveThePlayerItemCopy() {
+        let comp = AVMutableComposition()
+        _ = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
+        let g = GradedInstruction()
+        g.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: 2, preferredTimescale: 600))
+        g.pipTracks = [7]; g.pipFrom = 1; g.pipTo = 3
+        g.effects = [7: "bw"]; g.graded = [7: "cam"]
+        g.transitions = [(at: 1, kind: "dip", duration: 0.4)]
+        let vc = AVMutableVideoComposition()
+        vc.customVideoCompositorClass = GradingCompositor.self
+        vc.frameDuration = CMTime(value: 1, timescale: 30); vc.renderSize = CGSize(width: 64, height: 36)
+        vc.instructions = [g]
+        let item = AVPlayerItem(asset: comp)
+        item.videoComposition = vc
+        let back = item.videoComposition?.instructions.first as? GradedInstruction
+        XCTAssertNotNil(back, "the instruction must stay a GradedInstruction")
+        XCTAssertEqual(back?.pipTracks, [7])
+        XCTAssertEqual(back?.pipFrom, 1); XCTAssertEqual(back?.pipTo, 3)
+        XCTAssertEqual(back?.effects[7], "bw"); XCTAssertEqual(back?.graded[7], "cam")
+        XCTAssertEqual(back?.transitions.count, 1)
+    }
+}

@@ -132,7 +132,16 @@ public enum LUT {
 // MARK: - Compositor
 
 /// An instruction that knows which tracks carry story footage, and from which camera, in its stretch.
-public final class GradedInstruction: AVMutableVideoCompositionInstruction, @unchecked Sendable {
+/// It is its own class, not a subclass of AVFoundation's instruction: an AVPlayerItem copies its video composition,
+/// and the copy turns a subclass back into a plain instruction, so the preview lost the speaker box, effects, grade
+/// and transitions while the export kept them. Objects of a custom class are passed through as they are.
+public final class GradedInstruction: NSObject, AVVideoCompositionInstructionProtocol, @unchecked Sendable {
+    public var timeRange = CMTimeRange.zero
+    public var layerInstructions: [AVVideoCompositionLayerInstruction] = []
+    public var enablePostProcessing: Bool { false }
+    public var containsTweening: Bool { true }
+    public var requiredSourceTrackIDs: [NSValue]? { layerInstructions.map { NSNumber(value: $0.trackID) } }
+    public var passthroughTrackID: CMPersistentTrackID { kCMPersistentTrackID_Invalid }
     public var grade = ColorGrade()
     /// Track → camera asset id, for the layers that get the grade.
     public var graded: [CMPersistentTrackID: String] = [:]
@@ -338,14 +347,17 @@ public final class GradingCompositor: NSObject, AVVideoCompositing {
         let size = request.renderContext.size
         let t = request.compositionTime
         var frame = CIImage(color: .black).cropped(to: CGRect(origin: .zero, size: size))
-        if let ins = request.videoCompositionInstruction as? AVVideoCompositionInstruction {
+        let raw = request.videoCompositionInstruction
+        let lis = (raw as? GradedInstruction)?.layerInstructions ?? (raw as? AVVideoCompositionInstruction)?.layerInstructions
+        if let lis {
+            let ins = raw
             let graded = (ins as? GradedInstruction)?.graded ?? [:]
             let grade = (ins as? GradedInstruction)?.grade ?? ColorGrade()
             let effects = (ins as? GradedInstruction)?.effects ?? [:]
             let pipTracks = (ins as? GradedInstruction)?.pipTracks ?? []
             var pipped: [CIImage] = []
             // layerInstructions are top first; draw bottom up.
-            for li in ins.layerInstructions.reversed() {
+            for li in lis.reversed() {
                 guard let px = request.sourceFrame(byTrackID: li.trackID) else { continue }
                 var img = CIImage(cvPixelBuffer: px)
                 let h = img.extent.height
