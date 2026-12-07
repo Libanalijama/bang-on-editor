@@ -41,6 +41,8 @@ public struct Graphic: Codable, Equatable, Identifiable {
     public var files: [String]?
     /// It covers the whole picture (measured on the render): subtitles step aside while it is up.
     public var fullFrame: Bool?
+    /// "card": a full-screen explainer card with the speaker shrunk into a box on the right while it is up.
+    public var layout: String?
 
     public struct Nudge: Codable, Equatable {
         /// Shares of the frame (+ right, + down) and size (1 = as designed).
@@ -203,6 +205,7 @@ public enum GraphicStudio {
             var extra = picks.isEmpty ? "" : GraphicLibrary.note(picks)
             extra += Shotcraft.prepare(for: g.label + " " + g.brief, into: dir + "/reference")
             extra += neighbours(of: g.id, project: project, start: start, duration: dur)
+            if g.layout == "card" { extra += Self.cardNote }
             if !extra.isEmpty, let h = FileHandle(forWritingAtPath: dir + "/brief.md") {
                 h.seekToEndOfFile()
                 h.write(Data(extra.utf8)); try? h.close()
@@ -719,6 +722,18 @@ public enum GraphicStudio {
         guard d > 0, let a = await alphaStats(movie, at: d * 0.5) else { return false }
         return a.min > 200
     }
+
+    static let cardNote = """
+
+    ## Layout: full-screen explainer card
+    This graphic fills the WHOLE frame with an opaque background (no transparency anywhere): the editor shrinks the \
+    speaker into a rounded box at the right edge (x 70–96%, y 25–75% of the frame) on top of it while it is up, so \
+    keep that area free of content. Build it as a clean explainer card: a soft off-white or brand background, one large \
+    raised card on the left two-thirds with a bold headline and a small grey subline, then the content (price chips, a \
+    big number, a short chart, steps joined by arrows, a progress track) revealed in time with the words, one accent \
+    colour. Smooth eases, everything settled and readable for at least a second.
+
+    """
 
     /// Other graphics on screen while this one plays, and where (measured from their renders), so two never sit on
     /// top of each other.

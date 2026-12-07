@@ -17,6 +17,7 @@ struct SidePanel: View {
             Picker("", selection: $tab) {
                 Text("Ask").tag(2)
                 Text("Clips").tag(3)
+                Text("Effects").tag(4)
                 Text("Cuts").tag(0)
                 Text("Transcript").tag(1)
             }
@@ -28,6 +29,7 @@ struct SidePanel: View {
             case 0: RemovedList(store: store)
             case 1: TranscriptView(store: store)
             case 3: ClipsView(store: store)
+            case 4: EffectsPanel(store: store)
             default: ChatView(store: store)
             }
         }

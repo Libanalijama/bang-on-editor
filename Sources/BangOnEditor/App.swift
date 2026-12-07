@@ -53,7 +53,18 @@ struct BangOnEditorApp: App {
                 Button("Redo") { store.redo() }.keyboardShortcut("z", modifiers: [.command, .shift]).disabled(!store.canRedo)
             }
             CommandMenu("Edit Cut") {
-                Button("Split at Playhead  (S)") { store.splitAtPlayhead() }
+                Button("Add Edit (Split at Playhead)") { store.splitAtPlayhead() }.keyboardShortcut("k")
+                Button("Ripple Trim Previous Edit to Playhead  (Q)") { store.rippleTrim(toPlayhead: true) }
+                Button("Ripple Trim Next Edit to Playhead  (W)") { store.rippleTrim(toPlayhead: false) }
+                Button("Mark In  (I)") { store.markIn = store.currentTime }
+                Button("Mark Out  (O)") { store.markOut = store.currentTime }
+                Button("Extract In to Out  (')") { store.extractMarked() }
+                Button("Apply Cross Dissolve at Nearest Cut") { store.applyTransition("dissolve") }.keyboardShortcut("d")
+                Button("Copy Timeline Item") { store.copySelection() }
+                Button("Paste at Playhead") { store.pasteAtPlayhead() }
+                Button("Zoom to Fit  (\\)") { store.zoomToFit() }
+                Button(store.snapping ? "Turn Snapping Off  (S)" : "Turn Snapping On  (S)") { store.snapping.toggle() }
+                Button("Auto-Edit Everything") { store.autoEdit() }.disabled(store.project == nil || store.busy)
                 Button("Delete Selected  (⌫)") { store.deleteSelectedClip() }
                 Divider()
                 ForEach(Pacing.allCases, id: \.self) { p in
@@ -277,6 +288,16 @@ struct ContentView: View {
                 .pickerStyle(.segmented)
                 .frame(width: 230)
                 .help("How much of each pause to keep")
+                Picker("Tool", selection: $store.tool) {
+                    Image(systemName: "cursorarrow").help("Selection tool (V)").tag(EditTool.select)
+                    Image(systemName: "scissors").help("Razor tool (C)").tag(EditTool.razor)
+                }
+                .pickerStyle(.segmented).frame(width: 80)
+                Toggle(isOn: $store.snapping) { Image(systemName: "arrow.left.and.line.vertical.and.arrow.right") }
+                    .toggleStyle(.button).help("Snapping (S)")
+                Button { store.autoEdit() } label: { Label("Auto-Edit", systemImage: "wand.and.stars") }
+                    .buttonStyle(.borderedProminent).disabled(store.busy || store.project == nil)
+                    .help("The AI makes the full first edit: cuts, B-roll, graphics, subtitles, sound")
                 Button { store.undo() } label: { Image(systemName: "arrow.uturn.backward") }.disabled(!store.canUndo).help("Undo ⌘Z")
                 Button { store.redo() } label: { Image(systemName: "arrow.uturn.forward") }.disabled(!store.canRedo).help("Redo ⇧⌘Z")
                 Menu {
@@ -300,7 +321,7 @@ struct ContentView: View {
             Text("\(formatTime(store.currentTime, fps: store.fps))  /  \(formatTime(store.duration, fps: store.fps))")
                 .font(.system(size: 13, design: .monospaced))
             Spacer()
-            Button { store.splitAtPlayhead() } label: { Label("Split", systemImage: "scissors") }.help("Split at playhead (S)").disabled(store.project == nil)
+            Button { store.splitAtPlayhead() } label: { Label("Cut", systemImage: "scissors") }.help("Add edit at playhead (⌘K)").disabled(store.project == nil)
             Image(systemName: "minus.magnifyingglass").foregroundStyle(.secondary)
             Slider(value: Binding(get: { log(store.zoom) }, set: { store.zoom = exp($0) }), in: log(4)...log(800)).frame(width: 140)
             Image(systemName: "plus.magnifyingglass").foregroundStyle(.secondary)
@@ -319,7 +340,7 @@ struct ContentView: View {
                 ProgressView().controlSize(.mini)
                 Text(ps).font(.caption).foregroundStyle(.secondary)
             }
-            Text("Space play · J K L shuttle · ← → frame · ↑ ↓ edits · S split · ⌫ delete · ⌘Z undo")
+            Text("Space play · J K L · I/O marks · V select · C razor · ⌘K cut · Q/W ripple trim · S snap · \\ fit · ⌫ ripple delete · ⌘Z undo")
                 .font(.caption2).foregroundStyle(.tertiary)
         }
         .padding(.horizontal, 12).padding(.vertical, 5)

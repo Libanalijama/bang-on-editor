@@ -154,7 +154,7 @@ public struct Overlay: Codable, Equatable, Identifiable {
 /// A quick move at a moment of the edit — a whip pan, a glitch or a flash — pinned to the footage
 /// (`assetId` at `source`) so it moves with the edit. It plays `duration` seconds centred on that moment.
 public struct Transition: Codable, Equatable, Identifiable {
-    public static let kinds = ["whip", "glitch", "flash"]
+    public static let kinds = ["whip", "glitch", "flash", "dip"]
     public var id: String
     public var kind: String
     public var assetId: String
@@ -298,6 +298,12 @@ public struct Project: Codable {
     public var cutStyles: [CutStyle] = []
     public var markers: [Marker] = []
     public var transitions: [Transition] = []
+    /// Clips the editor dragged to a new place on V1 (applied in order after every rebuild of the cut).
+    public var clipMoves: [ClipMove] = []
+    /// Effects on story clips (V1), pinned to a moment inside the clip so they survive re-cuts.
+    public var clipFX: [ClipFX] = []
+    /// What each B-roll clip shows (one line, from its frames), so the AI can place it by meaning.
+    public var brollNotes: [String: String] = [:]
     /// Graphics over the edit (titles, lower thirds, …) and the house look they start from.
     public var graphics: [Graphic] = []
     public var brand = Brand()
@@ -323,7 +329,7 @@ public struct Project: Codable {
 
     enum CodingKeys: String, CodingKey {
         case version, name, media, clips, removed, pacing, notes, createdAt, updatedAt
-        case manualRemovals, restored, splits, findings, aiProvider, aiError, order, takeGroups, excluded, multicam, overlays, broll, cutStyles, markers, transitions, graphics, brand, soundFiles, sounds, mix, reference, feelOverride, punches, proxies, subtitles, grade, wordFixes
+        case clipMoves, clipFX, brollNotes, manualRemovals, restored, splits, findings, aiProvider, aiError, order, takeGroups, excluded, multicam, overlays, broll, cutStyles, markers, transitions, graphics, brand, soundFiles, sounds, mix, reference, feelOverride, punches, proxies, subtitles, grade, wordFixes
         // Stage 1–2 files (one clip): read and converted, never written.
         case restoredSpans, splitPoints
     }
@@ -354,6 +360,9 @@ public struct Project: Codable {
         cutStyles = try c.decodeIfPresent([CutStyle].self, forKey: .cutStyles) ?? []
         markers = try c.decodeIfPresent([Marker].self, forKey: .markers) ?? []
         transitions = try c.decodeIfPresent([Transition].self, forKey: .transitions) ?? []
+        clipMoves = try c.decodeIfPresent([ClipMove].self, forKey: .clipMoves) ?? []
+        clipFX = try c.decodeIfPresent([ClipFX].self, forKey: .clipFX) ?? []
+        brollNotes = try c.decodeIfPresent([String: String].self, forKey: .brollNotes) ?? [:]
         // Graphics from the first (template) design are dropped rather than failing the whole project.
         graphics = (try? c.decodeIfPresent([Graphic].self, forKey: .graphics)) ?? []
         brand = (try? c.decodeIfPresent(Brand.self, forKey: .brand)) ?? Brand()
@@ -386,6 +395,7 @@ public struct Project: Codable {
         try c.encode(multicam, forKey: .multicam)
         try c.encode(overlays, forKey: .overlays); try c.encode(broll, forKey: .broll)
         try c.encode(cutStyles, forKey: .cutStyles); try c.encode(markers, forKey: .markers); try c.encode(transitions, forKey: .transitions)
+        try c.encode(clipMoves, forKey: .clipMoves); try c.encode(clipFX, forKey: .clipFX); try c.encode(brollNotes, forKey: .brollNotes)
         try c.encode(graphics, forKey: .graphics); try c.encode(brand, forKey: .brand)
         try c.encode(soundFiles, forKey: .soundFiles); try c.encode(sounds, forKey: .sounds); try c.encode(mix, forKey: .mix)
         try c.encodeIfPresent(reference, forKey: .reference); try c.encodeIfPresent(feelOverride, forKey: .feelOverride)
@@ -485,4 +495,45 @@ public func formatTime(_ t: Double, fps: Double = 0) -> String {
     let cs = Int(((a - floor(a)) * 100).rounded(.down))
     if h > 0 { return String(format: "%@%d:%02d:%02d.%02d", neg ? "-" : "", h, m, s, cs) }
     return String(format: "%@%d:%02d.%02d", neg ? "-" : "", m, s, cs)
+}
+
+
+/// A story clip moved on V1: the clip holding `source` of `asset` goes before the clip holding `beforeSource` of
+/// `beforeAsset` (or to the end when that is nil). Pinned to source moments, so trims and re-cuts keep it.
+public struct ClipMove: Codable, Equatable {
+    public var asset: String; public var source: Double
+    public var beforeAsset: String?; public var beforeSource: Double?
+    public init(asset: String, source: Double, beforeAsset: String?, beforeSource: Double?) {
+        self.asset = asset; self.source = source; self.beforeAsset = beforeAsset; self.beforeSource = beforeSource
+    }
+}
+
+/// An effect on the story clip that holds `source` of `asset`.
+public struct ClipFX: Codable, Equatable {
+    public var asset: String; public var source: Double; public var effect: String
+    public init(asset: String, source: Double, effect: String) { self.asset = asset; self.source = source; self.effect = effect }
+}
+
+extension Project {
+    static func index(_ clips: [Clip], _ asset: String, _ s: Double) -> Int? {
+        clips.firstIndex { $0.assetId == asset && s >= $0.srcIn - 1e-6 && s < $0.srcOut }
+    }
+
+    /// The clips with the editor's moves applied.
+    public static func applyMoves(_ clips0: [Clip], _ moves: [ClipMove]) -> [Clip] {
+        var clips = clips0
+        for m in moves {
+            guard let i = index(clips, m.asset, m.source) else { continue }
+            let c = clips.remove(at: i)
+            if let ba = m.beforeAsset, let bs = m.beforeSource, let j = index(clips, ba, bs) { clips.insert(c, at: j) }
+            else if m.beforeAsset == nil { clips.append(c) }
+            else { clips.insert(c, at: min(i, clips.count)) }
+        }
+        return clips
+    }
+
+    /// The effect on story clip c (nil = as shot).
+    public func effect(of c: Clip) -> String? {
+        clipFX.last { $0.asset == c.assetId && $0.source >= c.srcIn - 1e-6 && $0.source < c.srcOut }?.effect
+    }
 }

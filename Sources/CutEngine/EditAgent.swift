@@ -103,6 +103,7 @@ public enum EditAgent {
         public var vignette: Double?
         public var lut: String?
         public var kind: String?       // sfx from the library
+        public var layout: String?     // graphic: "card" = full-screen explainer card with the speaker in a box on the right
         public var effect: String?     // broll / effect: a look on one B-roll shot (bw, flicker, sepia, none)
         public var query: String?      // stock: what the footage should show
         public var stock: [String]?    // graphic: stock clips to show inside it, one query each
@@ -263,7 +264,7 @@ public enum EditAgent {
         let brollClips = p.media.filter { p.broll.contains($0.id) }
         if !brollClips.isEmpty {
             timeline.append("B-ROLL CLIPS (pictures to lay over the story, not in it): " + brollClips.map {
-                "clip \(clipNo[$0.id]!) = \($0.fileName) (\(String(format: "%.1fs", $0.duration)))" }.joined(separator: "; "))
+                "clip \(clipNo[$0.id]!) = \($0.fileName) (\(String(format: "%.1fs", $0.duration)))" + (p.brollNotes[$0.id].map { ": " + $0 } ?? "") }.joined(separator: "; "))
         }
         for (k, o) in p.overlays.enumerated() {
             let w = wordAt(o.anchorAsset, o.anchorSource).map { "from word \($0)" } ?? "(its moment is cut out, not shown)"
@@ -390,19 +391,24 @@ public enum EditAgent {
         - {"op":"broll","clip":N,"from":A,"to":B,"start":S}: lay B-roll clip N over words A..B (track V2; the sound \
         stays the speaker's), starting S seconds into the B-roll clip (default 0). ("put the trampoline shot over this").
         - {"op":"remove_broll","id":"b2"}: take a B-roll shot off. Add "effect":"bw|flicker|sepia" to a broll step for \
-        a look on that shot only (flicker = old black-and-white film); {"op":"effect","id":"b2","effect":"flicker|bw|sepia|none"} \
-        changes it later.
+        a look on that shot only (flicker = old black-and-white film); {"op":"effect","id":"b2","effect":"…|none"} \
+        changes it later. Effects: bw, flicker, sepia, blur, vignette, warm, cool, punchy. {"op":"effect","index":N,"effect":"…"} \
+        puts one on the story clip (V1) that holds word N.
         - {"op":"stock","query":"robot arm in a factory","from":A,"to":B,"effect":"…"}: STOCK FOOTAGE as B-roll over words \
         A..B — downloaded from Pexels by what it should show (a short concrete visual description, 2-6 words, no \
         names of people or brands). Use it whenever the edit needs pictures the footage doesn't have. Never use stock \
         to stand for a real person who is named (a stranger shown while "Kiran" is said reads as Kiran): show what \
         they do or a graphic with their name instead.
-        - {"op":"transition","index":N,"style":"whip|glitch|flash","seconds":0.3}: a quick whip pan, glitch or white \
-        flash centred on word N (at a cut, or where B-roll or a graphic comes in). {"op":"remove_transition","id":"t2"}
+        - {"op":"transition","index":N,"style":"whip|glitch|flash|dip","seconds":0.3}: a quick whip pan, glitch, white \
+        flash or dip to black centred on word N (at a cut, or where B-roll or a graphic comes in). {"op":"remove_transition","id":"t2"}
         - {"op":"dissolve","index":N,"seconds":0.5}: dissolve at the cut just before word N (0 = straight cut again).
         - {"op":"audio_lead","index":N,"seconds":S}: at the cut before word N, sound leads the picture by S seconds \
         (J-cut, "hear him before we see him") or trails it if S is negative (L-cut, "stay on her while he starts"); 0 resets.
         - {"op":"marker","index":N,"note":"text"} / {"op":"remove_marker","id":"m2"}: a note on the timeline at word N.
+        - {"op":"graphic","label":"short name","brief":"…","from":A,"to":B,"layout":"card"}: "layout":"card" makes it a \
+        FULL-SCREEN EXPLAINER CARD and shrinks the speaker into a rounded box on the right edge while it is up (the \
+        explainer look of top AI-edited channels): use it for lists, prices, numbers, comparisons, timelines, charts and \
+        steps, alternating with the speaker full frame. Leave "layout" out for an overlay on the footage.
         - {"op":"graphic","label":"short name","brief":"…","from":A,"to":B}: a motion graphic over words A..B (or \
         "index":N with "seconds":S). A motion designer builds it from scratch in HTML/CSS/SVG/canvas/WebGL with GSAP \
         animation, rendered with transparency over the footage, so ANYTHING is possible: name supers, kinetic \
@@ -449,6 +455,11 @@ public enum EditAgent {
         - {"op":"loudness","lufs":-14}: loudness of the export (-14 YouTube/social, -16 podcasts, -23 broadcast; 0 = off).
 
         HOW TO DECIDE:
+        - "Auto-edit" / "edit everything" / a first cut of a whole shoot: ONE full pass — set_pacing, cut retakes and \
+        flubs, lay the B-ROLL CLIPS where what they show matches what is said (use their descriptions), 4-10 graphics \
+        (explainer cards with "layout":"card" for lists, numbers and comparisons; name supers on first mention of a \
+        person; a hook graphic in the first seconds), punch_ins, plain subtitles, whooshes on graphic entrances, \
+        quiet music if SOUND FILES has some. Keep every graphic in one house style unless the editor gave one.
         - A request for a "highly edited", "YouTube", "MrBeast", "Nico", "viral" or "make it pop" edit is a full pass, \
         in ONE answer: tighten the pacing, punch_ins (cut style ~every 2-3s for MrBeast energy; smooth ~4s for calmer), \
         plain subtitles for the whole edit (designed captions only if they asked for a caption style), \
@@ -672,6 +683,18 @@ public enum EditAgent {
                 mark(first.assetId, first.word.start)
                 applied.append(String(format: "B-roll %@ over %@ (words %d–%d, %.1fs)%@", m.fileName, quote(r), r.lowerBound, r.upperBound, t1 - t0 + 0.2,
                                       o.effect.map { $0 == "none" ? "" : ", \($0)" } ?? ""))
+            case "effect" where o.id == nil && o.index != nil:
+                let fx = o.effect ?? o.style ?? "none"
+                guard fx == "none" || ClipEffect.names.contains(fx) else { rejected.append("effect: no effect “\(fx)”"); continue }
+                guard let i = o.index, i >= 0, i < n else { rejected.append("effect: needs a word"); continue }
+                let e = sw.entries[i]
+                guard let c = p.clips.first(where: { $0.assetId == e.assetId && e.word.start >= $0.srcIn - 1e-6 && e.word.start < $0.srcOut }) else {
+                    rejected.append("effect at word \(i): that moment is cut"); continue
+                }
+                p.clipFX.removeAll { $0.asset == c.assetId && $0.source >= c.srcIn - 1e-6 && $0.source < c.srcOut }
+                if fx != "none" { p.clipFX.append(ClipFX(asset: c.assetId, source: (c.srcIn + c.srcOut) / 2, effect: fx)) }
+                mark(e.assetId, e.word.start)
+                applied.append(fx == "none" ? "Clip at word \(i) as shot again" : "Clip at word \(i): \(ClipEffect.labels[fx] ?? fx)")
             case "effect":
                 guard let id = o.id, let k = Int(id.dropFirst()), k >= 1, k <= p.overlays.count else { rejected.append("effect \(o.id ?? "?"): no such B-roll shot"); continue }
                 let fx = o.effect ?? o.style ?? "none"
@@ -738,6 +761,7 @@ public enum EditAgent {
                 let label = o.label.flatMap { $0.isEmpty ? nil : $0 } ?? String(brief.prefix(40))
                 var g = Graphic(label: label, brief: brief, anchorAsset: first.assetId, anchorSource: first.word.start, duration: len)
                 if let f = o.files, !f.isEmpty { g.files = f }
+                if o.layout == "card" { g.layout = "card" }
                 p.graphics.append(g)
                 jobs.append(g.id)
                 mark(first.assetId, first.word.start)

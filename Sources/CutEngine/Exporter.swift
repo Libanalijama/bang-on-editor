@@ -142,7 +142,7 @@ public enum CompositionBuilder {
             if let srcV, pc.videoTo > pc.videoFrom {
                 let s = pc.clip.videoStart - pc.dissolveIn / 2
                 try vt.insertTimeRange(CMTimeRange(start: ct(s), duration: ct(pc.videoTo - pc.videoFrom)), of: srcV, at: ct(pc.videoFrom))
-                layers.append(Layer(track: vt, from: pc.videoFrom, to: pc.videoTo, tf: fit(tf, size), fadeOut: pc.dissolveOut, top: false, asset: vAsset.id))
+                layers.append(Layer(track: vt, from: pc.videoFrom, to: pc.videoTo, tf: fit(tf, size), fadeOut: pc.dissolveOut, top: false, asset: vAsset.id, effect: project.effect(of: pc.clip)))
             }
             if let srcA, pc.audioTo > pc.audioFrom {
                 let s = pc.clip.srcIn - pc.leadIn
@@ -248,7 +248,10 @@ public enum CompositionBuilder {
         // The editor's own compositor grades the footage and burns in subtitles; otherwise AVFoundation's.
         let moves = project.placedTransitions.filter { Transition.kinds.contains($0.transition.kind) }
             .map { (at: $0.at, kind: $0.transition.kind, duration: $0.transition.duration) }
-        let grading = project.grade.isActive || burn != nil || !moves.isEmpty || layers.contains { $0.effect != nil }
+        // Card graphics shrink the speaker into a box while they are up.
+        let cards = project.placedGraphics.filter { $0.graphic.layout == "card" && $0.graphic.movie != nil && !liveGraphics.contains($0.graphic.id) }
+            .map { (from: $0.start, to: $0.start + $0.graphic.duration) }
+        let grading = project.grade.isActive || burn != nil || !moves.isEmpty || layers.contains { $0.effect != nil } || !cards.isEmpty
         for (a, b) in zip(cuts, cuts.dropFirst()) {
             let mid = (a + b) / 2
             let here = layers.filter { $0.from <= mid && $0.to > mid }
@@ -261,6 +264,9 @@ public enum CompositionBuilder {
                 if project.grade.isActive { for l in here where l.z == 0 { if let id = l.asset { g.graded[l.track.trackID] = id } } }
                 for l in here { if let fx = l.effect { g.effects[l.track.trackID] = fx } }
                 g.transitions = moves.filter { $0.at + $0.duration / 2 > a && $0.at - $0.duration / 2 < b }
+                if let w = cards.first(where: { $0.from <= mid && $0.to > mid }) {
+                    g.pipTracks = Set(here.filter { !$0.top }.map { $0.track.trackID }); g.pipFrom = w.from; g.pipTo = w.to
+                }
                 ins = g
             } else { ins = AVMutableVideoCompositionInstruction() }
             ins.timeRange = CMTimeRange(start: ct(a), end: b >= end ? CMTimeMaximum(ct(b), comp.duration) : ct(b))

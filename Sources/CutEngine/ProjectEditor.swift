@@ -31,6 +31,7 @@ public enum ProjectEditor {
             p.clips = TakeMatcher.assemble(p, an, planned: planned, slots: slots)
         }
         p.clips = Multicam.apply(p.clips, p)
+        p.clips = Project.applyMoves(p.clips, p.clipMoves)
         p.removed = removed
     }
 

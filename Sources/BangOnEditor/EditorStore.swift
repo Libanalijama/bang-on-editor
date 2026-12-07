@@ -38,6 +38,13 @@ final class EditorStore: ObservableObject {
     @Published var staleGraphics: Set<String> = []
     @Published var selectedWords: ClosedRange<Int>?
     @Published var zoom: Double = 40          // timeline pixels per second
+    /// Premiere-style tools and marks.
+    @Published var tool: EditTool = .select
+    @Published var snapping = true
+    @Published var markIn: Double?
+    @Published var markOut: Double?
+    var clipboard: TimelineClipboard?
+    var timelineWidth: CGFloat = 1000
     @Published var exportProgress: Float?
     @Published var errorMessage: String?
     /// Live clip layout while a trim is being dragged (nil when not trimming).
@@ -301,6 +308,27 @@ final class EditorStore: ObservableObject {
                     failed.append("\(m.fileName): \(error.localizedDescription)")
                 }
             }
+            // 3b. A-roll and B-roll: new clips with (almost) no speech are pictures to cut to, not story.
+            if var p = self.project {
+                let grouped = Set(p.multicam.flatMap { $0.angles.map(\.assetId) })
+                let pics = p.media.filter { m in fresh.contains(m.id) && !grouped.contains(m.id) && !p.broll.contains(m.id)
+                    && BrollNotes.looksLikeBroll(duration: m.duration, words: self.analyses[m.id]?.words.count ?? 0) }
+                // Never all of them: a shoot needs someone talking.
+                if !pics.isEmpty && pics.count < p.media.filter({ !p.broll.contains($0.id) }).count {
+                    for m in pics { p.broll.insert(m.id) }
+                    ProjectEditor.matchTakes(&p, self.analyses)
+                    self.project = p
+                    self.save()
+                    await self.rebuildPlayer(keepTime: self.currentTime)
+                }
+                let undescribed = p.media.filter { p.broll.contains($0.id) && p.brollNotes[$0.id] == nil }
+                if !undescribed.isEmpty {
+                    let notes = await Task.detached {
+                        BrollNotes.describe(undescribed, projectDir: dir) { msg in Task { @MainActor in self.status = msg + "…" } }
+                    }.value
+                    if var q = self.project { for (k, v) in notes { q.brollNotes[k] = v }; self.project = q; self.save() }
+                }
+            }
             // 4. Multicam: read the faces in each angle and cut to whoever is speaking.
             if var p = self.project, !p.multicam.isEmpty {
                 let an = self.analyses
@@ -324,6 +352,7 @@ final class EditorStore: ObservableObject {
                              p.storyOrder.count, p.storyOrder.count == 1 ? "" : "s", Date().timeIntervalSince(started))
             if !p.takeGroups.isEmpty { msg += " \(p.takeGroups.count) line\(p.takeGroups.count == 1 ? "" : "s") had more than one take." }
             if !p.excluded.isEmpty { msg += " \(p.excluded.count) clip\(p.excluded.count == 1 ? "" : "s") left out (see Clips)." }
+            if !p.broll.isEmpty { msg += " \(p.broll.count) B-roll clip\(p.broll.count == 1 ? "" : "s") ready for the AI (Auto-Edit places them)." }
             for g in p.multicam { msg += " Multicam: \(g.angles.count) cameras synced, \(Set(p.clips.compactMap(\.video)).count + 1) angles used." }
             self.status = msg + " " + self.aiSummary
             if !failed.isEmpty { self.errorMessage = "Couldn't import:\n" + failed.joined(separator: "\n") }
@@ -459,7 +488,7 @@ final class EditorStore: ObservableObject {
 
     // MARK: - Editing (every edit is undoable)
 
-    private func checkpoint() {
+    func checkpoint() {
         guard let p = project else { return }
         undoStack.append(p)
         if undoStack.count > 200 { undoStack.removeFirst() }
@@ -480,14 +509,14 @@ final class EditorStore: ObservableObject {
         afterEdit("Redone")
     }
 
-    private func afterEdit(_ message: String) {
+    func afterEdit(_ message: String) {
         save()
         status = message
         Task { await rebuildPlayer() }
     }
 
     /// Runs engine edits on the current project as one undo step.
-    private func change(_ message: String, _ f: (inout Project, ProjectEditor.Analyses) -> Void) {
+    func change(_ message: String, _ f: (inout Project, ProjectEditor.Analyses) -> Void) {
         guard var p = project else { return }
         checkpoint()
         f(&p, analyses)
@@ -716,7 +745,7 @@ final class EditorStore: ObservableObject {
     var selectedGraphic: Graphic? { project?.graphics.first { $0.id == selectedGraphicID } }
 
     /// Changes graphics without touching the cut. Undoable unless it's a job reporting back.
-    private func graphicsChange(_ message: String?, undoStep: Bool = true, rebuild: Bool = true, _ f: (inout Project) -> Void) {
+    func graphicsChange(_ message: String?, undoStep: Bool = true, rebuild: Bool = true, _ f: (inout Project) -> Void) {
         guard var p = project else { return }
         if undoStep { checkpoint() }
         f(&p)
@@ -742,7 +771,8 @@ final class EditorStore: ObservableObject {
     /// Graphics drawn live from their files in the preview (their renders are left out of the picture).
     var liveGraphicIDs: Set<String> {
         guard liveGraphics, let p = project, let dir = projectDir, GraphicStudio.runtimeScript() != nil else { return [] }
-        return Set(p.graphics.filter { !$0.captions && FileManager.default.fileExists(atPath: GraphicStudio.folder(dir, $0.id) + "/index.html")
+        // Card graphics play inside the composition (the speaker box is drawn over them), not as live pages.
+        return Set(p.graphics.filter { !$0.captions && $0.layout != "card" && FileManager.default.fileExists(atPath: GraphicStudio.folder(dir, $0.id) + "/index.html")
             && ($0.status == .ready || $0.needsRender == true) }.map(\.id))
     }
 
@@ -1476,6 +1506,17 @@ final class EditorStore: ObservableObject {
             // Leave typing in text fields alone.
             if let r = NSApp.keyWindow?.firstResponder, r is NSTextView { return e }
             let mods = e.modifierFlags.intersection([.command, .option, .control])
+            // Premiere's command keys: ⌘K add edit, ⌘C/⌘V copy and paste timeline items, ⌘D default transition.
+            if mods == [.command], self.project != nil {
+                switch e.charactersIgnoringModifiers?.lowercased() {
+                case "k": self.splitAtPlayhead(); return nil
+                case "d": self.applyTransition("dissolve"); return nil
+                case "c" where self.selectedOverlayID != nil || self.selectedSoundID != nil || self.selectedGraphicID != nil:
+                    self.copySelection(); return nil
+                case "v" where self.clipboard != nil: self.pasteAtPlayhead(); return nil
+                default: break
+                }
+            }
             if !mods.isEmpty { return e }
             let shift = e.modifierFlags.contains(.shift)
             switch e.keyCode {
@@ -1484,6 +1525,11 @@ final class EditorStore: ObservableObject {
             case 124: shift ? seek(currentTime + 1) : step(frames: 1); return nil  // →
             case 126: jumpToEdit(-1); return nil                                // ↑
             case 125: jumpToEdit(1); return nil                                 // ↓
+            case 53:                                                            // esc: clear selection
+                selectedClipID = nil; selectedOverlayID = nil; selectedGraphicID = nil; selectedSoundID = nil; selectedWords = nil
+                tool = .select; return nil
+            case 115: seek(0); return nil                                       // home
+            case 119: seek(duration); return nil                                // end
             case 51, 117:                                                       // delete
                 if selectedSoundID != nil { removeSelectedSound() }
                 else if selectedGraphicID != nil { removeSelectedGraphic() }
@@ -1496,7 +1542,18 @@ final class EditorStore: ObservableObject {
             case "j": shuttle(-1); return nil
             case "k": shuttle(0); return nil
             case "l": shuttle(1); return nil
-            case "s", "b": splitAtPlayhead(); return nil
+            case "v": tool = .select; status = "Selection tool (V)"; return nil
+            case "c": tool = .razor; status = "Razor tool (C): click a clip to cut it"; return nil
+            case "s": snapping.toggle(); status = snapping ? "Snapping on (S)" : "Snapping off (S)"; return nil
+            case "q": rippleTrim(toPlayhead: true); return nil
+            case "w": rippleTrim(toPlayhead: false); return nil
+            case "i": markIn = currentTime; if let o = markOut, o <= currentTime { markOut = nil }; return nil
+            case "o": markOut = currentTime; if let i = markIn, i >= currentTime { markIn = nil }; return nil
+            case "x":                                                            // mark the clip under the playhead
+                if let p = project, let loc = p.locate(currentTime) { markIn = clipStarts[loc.index]; markOut = clipStarts[loc.index] + p.clips[loc.index].duration }
+                return nil
+            case ";", "'": extractMarked(); return nil
+            case "\\": zoomToFit(); return nil
             case let c? where c.count == 1 && "123456789".contains(c) && shotHere != nil:   // multicam: angle N for this shot
                 switchAngle(Int(c)!); return nil
             case "0" where shotHere != nil: automaticAngleHere(); return nil

@@ -131,3 +131,33 @@ final class ShotcraftTests: XCTestCase {
         try? FileManager.default.removeItem(atPath: ref)
     }
 }
+
+final class PremiereTests: XCTestCase {
+    func testClipMovesSurviveAndReorder() {
+        let a = Clip(id: "1", assetId: "A", srcIn: 0, srcOut: 2), b = Clip(id: "2", assetId: "A", srcIn: 3, srcOut: 5), c = Clip(id: "3", assetId: "A", srcIn: 6, srcOut: 9)
+        // Move the last clip to the front, then the (old) first to the end.
+        let moves = [ClipMove(asset: "A", source: 7.5, beforeAsset: "A", beforeSource: 1),
+                     ClipMove(asset: "A", source: 1, beforeAsset: nil, beforeSource: nil)]
+        XCTAssertEqual(Project.applyMoves([a, b, c], moves).map(\.id), ["3", "2", "1"])
+        // A re-cut that trims a clip keeps the move (the pinned moment is still inside).
+        var c2 = c; c2.srcIn = 7
+        XCTAssertEqual(Project.applyMoves([a, b, c2], [moves[0]]).map(\.id), ["3", "1", "2"])
+    }
+
+    func testClipEffectFollowsTheClip() {
+        var p = Project(name: "t", media: [], clips: [Clip(id: "1", assetId: "A", srcIn: 0, srcOut: 4)], removed: [], pacing: .tight)
+        p.clipFX = [ClipFX(asset: "A", source: 2, effect: "bw")]
+        XCTAssertEqual(p.effect(of: p.clips[0]), "bw")
+        XCTAssertNil(p.effect(of: Clip(id: "2", assetId: "A", srcIn: 5, srcOut: 6)))
+        for n in ClipEffect.names { XCTAssertNotNil(ClipEffect.labels[n]) }
+    }
+
+    func testSpeakerBoxShrinksToTheRight() {
+        let size = CGSize(width: 1920, height: 1080)
+        let img = CIImage(color: .red).cropped(to: CGRect(origin: .zero, size: size))
+        XCTAssertEqual(ClipEffect.pip(img, size: size, p: 0).extent, CGRect(origin: .zero, size: size))
+        let box = ClipEffect.pip(img, size: size, p: 1).extent
+        XCTAssertGreaterThan(box.minX, 1920 * 0.6)
+        XCTAssertLessThan(box.width, 1920 * 0.35)
+    }
+}

@@ -142,12 +142,19 @@ public final class GradedInstruction: AVMutableVideoCompositionInstruction, @unc
     public var effects: [CMPersistentTrackID: String] = [:]
     /// Transitions on the finished frame: centre time on the timeline, kind, length.
     public var transitions: [(at: Double, kind: String, duration: Double)] = []
+    /// Speaker-in-a-box: these story tracks are drawn last, shrunk into a box on the right, while a card graphic is
+    /// up from `pipFrom` to `pipTo` (timeline seconds).
+    public var pipTracks: Set<CMPersistentTrackID> = []
+    public var pipFrom = 0.0, pipTo = 0.0
 }
 
 /// Looks on one shot and quick transitions, drawn by the compositor. All are deterministic in time, so the
 /// preview, a still and the export show the same frame.
 public enum ClipEffect {
-    public static let names = ["bw", "flicker", "sepia"]
+    public static let names = ["bw", "flicker", "sepia", "blur", "vignette", "warm", "cool", "punchy"]
+    /// What the editor's Effects panel shows for each.
+    public static let labels: [String: String] = ["bw": "Black & White", "flicker": "Old Film Flicker", "sepia": "Sepia",
+        "blur": "Gaussian Blur", "vignette": "Vignette", "warm": "Warm", "cool": "Cool", "punchy": "Punchy Contrast"]
 
     /// A repeatable 0…1 number for frame step n (so a flicker is the same on every render).
     static func noise(_ n: Int, _ salt: Int = 0) -> Double {
@@ -162,6 +169,16 @@ public enum ClipEffect {
             return img.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 0, kCIInputContrastKey: 1.15])
         case "sepia":
             return img.applyingFilter("CISepiaTone", parameters: [kCIInputIntensityKey: 0.85])
+        case "blur":
+            return img.clampedToExtent().applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: img.extent.height / 60]).cropped(to: img.extent)
+        case "vignette":
+            return img.applyingFilter("CIVignette", parameters: [kCIInputIntensityKey: 1.0, kCIInputRadiusKey: max(img.extent.width, img.extent.height) / 1100])
+        case "warm":
+            return img.applyingFilter("CITemperatureAndTint", parameters: ["inputNeutral": CIVector(x: 6500, y: 0), "inputTargetNeutral": CIVector(x: 5200, y: 0)])
+        case "cool":
+            return img.applyingFilter("CITemperatureAndTint", parameters: ["inputNeutral": CIVector(x: 6500, y: 0), "inputTargetNeutral": CIVector(x: 8200, y: 0)])
+        case "punchy":
+            return img.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 1.15, kCIInputContrastKey: 1.18])
         case "flicker":
             // Old film: black and white, contrasty, brightness jumping about 12 times a second, now and then a dark frame.
             let n = Int(t * 12)
@@ -183,6 +200,35 @@ public enum ClipEffect {
         }
     }
 
+    /// The speaker shrunk from full frame (p = 0) into a rounded box on the right edge (p = 1), with a soft shadow.
+    public static func pip(_ img: CIImage, size: CGSize, p: Double) -> CIImage {
+        let W = size.width, H = size.height, k = CGFloat(p)
+        let full = CGRect(origin: .zero, size: size)
+        let boxH = H * 0.5, boxW = boxH * 0.8
+        let box = CGRect(x: W * 0.955 - boxW, y: (H - boxH) / 2, width: boxW, height: boxH)
+        let cropW = min(W, H * 0.8)
+        let crop = CGRect(x: (W - cropW) / 2, y: 0, width: cropW, height: H)
+        func lerp(_ a: CGRect, _ b: CGRect) -> CGRect {
+            CGRect(x: a.minX + (b.minX - a.minX) * k, y: a.minY + (b.minY - a.minY) * k,
+                   width: a.width + (b.width - a.width) * k, height: a.height + (b.height - a.height) * k)
+        }
+        let cr = lerp(full, crop), dr = lerp(full, box)
+        var out = img.cropped(to: cr)
+            .transformed(by: CGAffineTransform(translationX: -cr.minX, y: -cr.minY)
+                .concatenating(CGAffineTransform(scaleX: dr.width / cr.width, y: dr.height / cr.height))
+                .concatenating(CGAffineTransform(translationX: dr.minX, y: dr.minY)))
+        guard k > 0.01 else { return out }
+        let radius = H * 0.022 * k
+        guard let mask = CIFilter(name: "CIRoundedRectangleGenerator", parameters: ["inputExtent": CIVector(cgRect: dr), "inputRadius": radius,
+                                                                                    "inputColor": CIColor.white])?.outputImage else { return out }
+        out = out.applyingFilter("CIBlendWithAlphaMask", parameters: [kCIInputBackgroundImageKey: CIImage.empty(), kCIInputMaskImageKey: mask])
+        let shadow = mask.applyingFilter("CIColorMatrix", parameters: ["inputRVector": CIVector(x: 0, y: 0, z: 0, w: 0), "inputGVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+                                                                        "inputBVector": CIVector(x: 0, y: 0, z: 0, w: 0), "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0.35 * k)])
+            .transformed(by: CGAffineTransform(translationX: 0, y: -H * 0.012))
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: H * 0.02 * k])
+        return out.composited(over: shadow)
+    }
+
     /// The finished frame at time t, with any transition whose window covers t drawn on it.
     public static func transition(_ frame: CIImage, at t: Double, _ list: [(at: Double, kind: String, duration: Double)]) -> CIImage {
         var out = frame
@@ -192,6 +238,9 @@ public enum ClipEffect {
             guard abs(dt) < half else { continue }
             let k = 1 - abs(dt) / half          // 0 at the edges, 1 at the moment itself
             switch x.kind {
+            case "dip":
+                let black = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: CGFloat(pow(k, 1.2)))).cropped(to: e)
+                out = black.composited(over: out)
             case "flash":
                 let white = CIImage(color: CIColor(red: 1, green: 1, blue: 1, alpha: CGFloat(pow(k, 1.5)))).cropped(to: e)
                 out = white.composited(over: out)
@@ -293,6 +342,8 @@ public final class GradingCompositor: NSObject, AVVideoCompositing {
             let graded = (ins as? GradedInstruction)?.graded ?? [:]
             let grade = (ins as? GradedInstruction)?.grade ?? ColorGrade()
             let effects = (ins as? GradedInstruction)?.effects ?? [:]
+            let pipTracks = (ins as? GradedInstruction)?.pipTracks ?? []
+            var pipped: [CIImage] = []
             // layerInstructions are top first; draw bottom up.
             for li in ins.layerInstructions.reversed() {
                 guard let px = request.sourceFrame(byTrackID: li.trackID) else { continue }
@@ -309,7 +360,14 @@ public final class GradingCompositor: NSObject, AVVideoCompositing {
                 if o < 0.999 {
                     img = img.applyingFilter("CIColorMatrix", parameters: ["inputAVector": CIVector(x: 0, y: 0, z: 0, w: CGFloat(o))])
                 }
+                if pipTracks.contains(li.trackID) { pipped.append(img); continue }
                 frame = img.composited(over: frame)
+            }
+            if let g = ins as? GradedInstruction, !pipped.isEmpty {
+                let ramp = 0.45, s = t.seconds
+                let x = max(0, min(1, min(s - g.pipFrom, g.pipTo - s) / ramp))
+                let p = x * x * (3 - 2 * x)
+                for img in pipped { frame = ClipEffect.pip(img, size: size, p: p).composited(over: frame) }
             }
             if let list = (ins as? GradedInstruction)?.transitions, !list.isEmpty { frame = ClipEffect.transition(frame, at: t.seconds, list) }
             if let burn = (ins as? GradedInstruction)?.burn, let sub = burn.image(at: t.seconds) { frame = sub.composited(over: frame) }

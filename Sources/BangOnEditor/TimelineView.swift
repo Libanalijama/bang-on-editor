@@ -8,9 +8,13 @@ struct TimelineView: View {
     @ObservedObject var store: EditorStore
     @State private var drag: DragMode?
 
-    enum DragMode { case scrub, trim(clipID: String, left: Bool, startX: CGFloat), overlay(id: String, start: Double, startX: CGFloat, lane: Lane) }
+    enum DragMode { case scrub, trim(clipID: String, left: Bool, startX: CGFloat), overlay(id: String, start: Double, startX: CGFloat, lane: Lane),
+                    move(clipID: String, startX: CGFloat), trimItem(id: String, left: Bool, startX: CGFloat), razor }
     enum Lane { case broll, graphic, sound }
     @State private var overlayShift: (id: String, dx: CGFloat)?
+    @State private var moveX: (id: String, x: CGFloat, startX: CGFloat)?
+    @State private var itemTrim: (id: String, left: Bool, dx: CGFloat)?
+    @State private var dropX: CGFloat?
 
     static let ruler: CGFloat = 24
     static let video: CGFloat = 58
@@ -34,6 +38,19 @@ struct TimelineView: View {
                         .frame(width: width, height: Self.height)
                         .contentShape(Rectangle())
                         .gesture(dragGesture)
+                        .onContinuousHover { phase in
+                            guard case .active(let p) = phase else { NSCursor.arrow.set(); return }
+                            if store.tool == .razor { NSCursor.crosshair.set() }
+                            else if nearEdge(p) { NSCursor.resizeLeftRight.set() }
+                            else { NSCursor.arrow.set() }
+                        }
+                        // Effects and transitions dragged in from the Effects panel.
+                        .dropDestination(for: String.self) { items, loc in
+                            dropX = nil
+                            guard let item = items.first else { return false }
+                            store.drop(item, at: t(loc.x), onBroll: loc.y >= Self.brollTop && loc.y < Self.videoTop)
+                            return true
+                        } isTargeted: { on in if !on { dropX = nil } }
                     // Playhead on top, drawn separately so it moves without redrawing the waveform.
                     Rectangle().fill(Color.red)
                         .frame(width: 2, height: Self.height)
@@ -42,6 +59,8 @@ struct TimelineView: View {
                 }
                 .frame(width: width, height: Self.height, alignment: .topLeading)
             }
+            .onAppear { store.timelineWidth = geo.size.width }
+            .onChange(of: geo.size.width) { _, w in store.timelineWidth = w }
         }
         .frame(height: Self.height + 14)
         .background(Color(nsColor: .underPageBackgroundColor))
@@ -68,6 +87,15 @@ struct TimelineView: View {
             tick += major
         }
 
+        // In and Out marks: the range shaded across every track.
+        if let a = store.markIn ?? (store.markOut != nil ? 0 : nil) {
+            let b = store.markOut ?? store.duration
+            let r = CGRect(x: x(a), y: 0, width: max(1, x(b) - x(a)), height: size.height)
+            ctx.fill(Path(r), with: .color(.white.opacity(0.07)))
+            ctx.fill(Path(CGRect(x: r.minX, y: 0, width: r.width, height: Self.ruler)), with: .color(.accentColor.opacity(0.35)))
+            if store.markIn != nil { ctx.draw(Text("I").font(.system(size: 9, weight: .bold)).foregroundColor(.white), at: CGPoint(x: r.minX + 3, y: 18), anchor: .leading) }
+            if store.markOut != nil { ctx.draw(Text("O").font(.system(size: 9, weight: .bold)).foregroundColor(.white), at: CGPoint(x: r.maxX - 3, y: 18), anchor: .trailing) }
+        }
         var start = 0.0
         let gY = Self.ruler
         let bY = Self.brollTop
@@ -101,6 +129,14 @@ struct TimelineView: View {
                            at: CGPoint(x: x0 + 6, y: vY + Self.video - 11), anchor: .leading)
             }
 
+            if vRect.width > 24, store.project?.effect(of: c) != nil {
+                let b = CGRect(x: vRect.maxX - 22, y: vY + 4, width: 18, height: 12)
+                ctx.fill(Path(roundedRect: b, cornerRadius: 3), with: .color(.black.opacity(0.45)))
+                ctx.draw(Text("fx").font(.system(size: 9, weight: .bold)).foregroundColor(.yellow), at: CGPoint(x: b.midX, y: b.midY))
+            }
+            if moveX?.id == c.id {
+                ctx.fill(Path(roundedRect: vRect, cornerRadius: 4), with: .color(.black.opacity(0.45)))
+            }
             // Waveform from the measured loudness.
             if let a = analysis, aRect.width > 2 {
                 var path = Path()
@@ -136,18 +172,21 @@ struct TimelineView: View {
         // V2: B-roll, pinned to the story.
         for (o, s) in store.project?.placedOverlays ?? [] {
             let dx = overlayShift?.id == o.id ? overlayShift!.dx : 0
-            let r = CGRect(x: x(s) + dx, y: bY + 2, width: max(4, CGFloat(o.duration) * CGFloat(store.zoom) - 1), height: Self.broll - 4)
+            let r = trimmed(CGRect(x: x(s) + dx, y: bY + 2, width: max(4, CGFloat(o.duration) * CGFloat(store.zoom) - 1), height: Self.broll - 4), o.id)
             let sel = o.id == store.selectedOverlayID
             ctx.fill(Path(roundedRect: r, cornerRadius: 4), with: .color(sel ? Color(red: 0.95, green: 0.62, blue: 0.2) : Color(red: 0.72, green: 0.45, blue: 0.14)))
             var inner = ctx
             inner.clip(to: Path(r.insetBy(dx: 4, dy: 0)))
+            if o.effect != nil {
+                ctx.draw(Text("fx").font(.system(size: 9, weight: .bold)).foregroundColor(.yellow), at: CGPoint(x: r.maxX - 10, y: r.midY))
+            }
             inner.draw(Text(store.project?.asset(o.assetId)?.fileName ?? "B-roll").font(.system(size: 10, weight: .medium)).foregroundColor(.white),
                        at: CGPoint(x: r.minX + 5, y: r.midY), anchor: .leading)
         }
         // Graphics lane.
         for (gr, s) in store.project?.placedGraphics ?? [] {
             let dx = overlayShift?.id == gr.id ? overlayShift!.dx : 0
-            let r = CGRect(x: x(s) + dx, y: gY + 2, width: max(4, CGFloat(gr.duration) * CGFloat(store.zoom) - 1), height: Self.gfx - 4)
+            let r = trimmed(CGRect(x: x(s) + dx, y: gY + 2, width: max(4, CGFloat(gr.duration) * CGFloat(store.zoom) - 1), height: Self.gfx - 4), gr.id)
             let sel = gr.id == store.selectedGraphicID
             let step = store.graphicSteps[gr.id]
             let base: Color = gr.status == .failed && step == nil ? Color(red: 0.75, green: 0.2, blue: 0.25)
@@ -202,7 +241,7 @@ struct TimelineView: View {
         for (so, s) in store.project?.placedSounds ?? [] {
             let dx = overlayShift?.id == so.id ? overlayShift!.dx : 0
             let len = min(so.duration, store.duration - s)
-            let r = CGRect(x: x(s) + dx, y: sY + 2, width: max(4, CGFloat(len) * CGFloat(store.zoom) - 1), height: Self.sfx - 4)
+            let r = trimmed(CGRect(x: x(s) + dx, y: sY + 2, width: max(4, CGFloat(len) * CGFloat(store.zoom) - 1), height: Self.sfx - 4), so.id)
             let sel = so.id == store.selectedSoundID
             let base = so.kind == .music ? Color(red: 0.15, green: 0.55, blue: 0.45) : Color(red: 0.8, green: 0.5, blue: 0.15)
             ctx.fill(Path(roundedRect: r, cornerRadius: 4), with: .color(base.opacity(sel ? 1 : 0.8)))
@@ -220,12 +259,57 @@ struct TimelineView: View {
             ctx.stroke(Path { $0.move(to: CGPoint(x: px, y: 2)); $0.addLine(to: CGPoint(x: px, y: Self.ruler)) }, with: .color(.red), lineWidth: 1)
             ctx.draw(Text(m.note).font(.system(size: 9)).foregroundColor(.red), at: CGPoint(x: px + 11, y: 7), anchor: .leading)
         }
+        // A clip being moved: where it will land (a bright insert line) and the clip under the pointer.
+        if let m = moveX, let c = clips.first(where: { $0.id == m.id }) {
+            let k = insertIndex(at: m.x)
+            let starts = store.clipStarts + [store.duration]
+            let ix = x(starts[min(k, starts.count - 1)])
+            ctx.stroke(Path { $0.move(to: CGPoint(x: ix, y: vY - 6)); $0.addLine(to: CGPoint(x: ix, y: aY + Self.audio + 4)) }, with: .color(.white), lineWidth: 3)
+            let w = CGFloat(c.duration * store.zoom)
+            let ghost = CGRect(x: m.x - w / 2, y: vY + 6, width: w, height: Self.video - 12)
+            ctx.fill(Path(roundedRect: ghost, cornerRadius: 4), with: .color(.accentColor.opacity(0.55)))
+            ctx.stroke(Path(roundedRect: ghost, cornerRadius: 4), with: .color(.white), lineWidth: 1.5)
+        }
         // Track labels
         ctx.draw(Text("G").font(.system(size: 9, weight: .bold)).foregroundColor(.white.opacity(0.5)), at: CGPoint(x: 2, y: gY + 6), anchor: .leading)
         ctx.draw(Text("V2").font(.system(size: 9, weight: .bold)).foregroundColor(.white.opacity(0.5)), at: CGPoint(x: 2, y: bY + 6), anchor: .leading)
         ctx.draw(Text("V1").font(.system(size: 9, weight: .bold)).foregroundColor(.white.opacity(0.5)), at: CGPoint(x: 2, y: vY + 6), anchor: .leading)
         ctx.draw(Text("A1").font(.system(size: 9, weight: .bold)).foregroundColor(.white.opacity(0.5)), at: CGPoint(x: 2, y: aY + 6), anchor: .leading)
         ctx.draw(Text("A2").font(.system(size: 9, weight: .bold)).foregroundColor(.white.opacity(0.5)), at: CGPoint(x: 2, y: sY + 6), anchor: .leading)
+    }
+
+    /// An item's rectangle while one of its edges is being dragged.
+    func trimmed(_ r: CGRect, _ id: String) -> CGRect {
+        guard let tr = itemTrim, tr.id == id else { return r }
+        return tr.left ? CGRect(x: r.minX + tr.dx, y: r.minY, width: max(4, r.width - tr.dx), height: r.height)
+                       : CGRect(x: r.minX, y: r.minY, width: max(4, r.width + tr.dx), height: r.height)
+    }
+
+    /// The clip boundary (0…count) nearest to x, for dropping a moved clip.
+    func insertIndex(at px: CGFloat) -> Int {
+        let starts = store.clipStarts + [store.duration]
+        let tt = t(px)
+        return starts.indices.min { abs(starts[$0] - tt) < abs(starts[$1] - tt) } ?? 0
+    }
+
+    /// An item on V2, G or A2 whose edge is within 6 px.
+    func itemEdge(at p: CGPoint) -> (id: String, left: Bool)? {
+        guard let pr = store.project else { return nil }
+        var items: [(String, Double, Double)] = []
+        if p.y >= Self.ruler && p.y < Self.brollTop { items = pr.placedGraphics.map { ($0.graphic.id, $0.start, $0.graphic.duration) } }
+        else if p.y >= Self.brollTop && p.y < Self.videoTop { items = pr.placedOverlays.map { ($0.overlay.id, $0.start, $0.overlay.duration) } }
+        else if p.y >= Self.soundTop { items = pr.placedSounds.map { ($0.sound.id, $0.start, min($0.sound.duration, store.duration - $0.start)) } }
+        for (id, s, d) in items {
+            if abs(p.x - x(s)) <= 6 { return (id, true) }
+            if abs(p.x - x(s + d)) <= 6 { return (id, false) }
+        }
+        return nil
+    }
+
+    func nearEdge(_ p: CGPoint) -> Bool {
+        if itemEdge(at: p) != nil { return true }
+        guard p.y >= Self.videoTop && p.y < Self.soundTop else { return false }
+        return store.clipStarts.contains { abs(x($0) - p.x) <= 6 } || abs(x(store.duration) - p.x) <= 6
     }
 
     // MARK: Interaction
@@ -240,23 +324,47 @@ struct TimelineView: View {
                     store.seek(t(g.location.x))
                 case .trim(let id, let left, let sx):
                     store.trimPreview(clipID: id, leftEdge: left, delta: Double(g.location.x - sx) / store.zoom)
-                case .overlay(let id, _, let sx, _):
-                    overlayShift = (id, g.location.x - sx)
-                case .none: break
+                case .overlay(let id, let s0, let sx, _):
+                    // Snaps the item's start to cuts, the playhead and other items.
+                    let to = store.snapped(s0 + Double(g.location.x - sx) / store.zoom, excluding: id)
+                    overlayShift = (id, CGFloat((to - s0) * store.zoom))
+                case .move(let id, let sx):
+                    if abs(g.location.x - sx) > 4 || moveX != nil { moveX = (id, g.location.x, sx) }
+                case .trimItem(let id, let left, let sx):
+                    itemTrim = (id, left, g.location.x - sx)
+                case .razor, .none: break
                 }
             }
             .onEnded { g in
-                if case .trim(let id, _, _) = drag { store.commitTrim(clipID: id) }
+                if case .move(let id, _) = drag {
+                    if let m = moveX { store.moveStoryClip(id, toIndex: insertIndex(at: m.x)) }
+                    else { selectOnly(clip: id) }
+                    moveX = nil
+                }
+                else if case .trimItem(let id, let left, let sx) = drag {
+                    itemTrim = nil
+                    store.trimItem(id, leftEdge: left, delta: Double(g.location.x - sx) / store.zoom)
+                }
+                else if case .razor = drag {
+                    let p = g.startLocation
+                    if p.y >= Self.brollTop && p.y < Self.videoTop,
+                       let o = store.project?.placedOverlays.last(where: { t(p.x) >= $0.start && t(p.x) < $0.start + $0.overlay.duration }) {
+                        store.splitOverlay(o.overlay.id, at: t(p.x))
+                    } else if p.y >= Self.videoTop && p.y < Self.soundTop { store.split(at: store.snapped(t(p.x))) }
+                }
+                else if case .trim(let id, _, _) = drag { store.commitTrim(clipID: id) }
                 else if case .overlay(let id, let s, let sx, let lane) = drag {
-                    overlayShift = nil
-                    let to = s + Double(g.location.x - sx) / store.zoom
+                    let to2 = s + Double(overlayShift?.dx ?? 0) / store.zoom
                     if abs(g.location.x - sx) >= 3 {
+                        let to = to2
+                        overlayShift = nil
                         switch lane {
                         case .graphic: store.moveGraphic(id, to: to)
                         case .broll: store.moveOverlay(id, to: to)
                         case .sound: store.moveSound(id, to: to)
                         }
                     }
+                    overlayShift = nil
                 }
                 else if case .scrub = drag, abs(g.translation.width) < 3, g.startLocation.y > Self.ruler {
                     // A click on a clip selects it.
@@ -280,8 +388,22 @@ struct TimelineView: View {
         return nil
     }
 
+    func selectOnly(clip id: String?) {
+        store.selectedClipID = id
+        store.selectedOverlayID = nil; store.selectedGraphicID = nil; store.selectedSoundID = nil; store.selectedWords = nil
+    }
+
     func beginDrag(at p: CGPoint) -> DragMode {
         guard p.y > Self.ruler else { return .scrub }
+        if store.tool == .razor { return .razor }
+        // The edge of a B-roll shot, graphic or sound: trim it.
+        if let e = itemEdge(at: p) {
+            store.selectedClipID = nil
+            store.selectedOverlayID = store.project?.overlays.contains { $0.id == e.id } == true ? e.id : nil
+            store.selectedGraphicID = store.project?.graphics.contains { $0.id == e.id } == true ? e.id : nil
+            store.selectedSoundID = store.project?.sounds.contains { $0.id == e.id } == true ? e.id : nil
+            return .trimItem(id: e.id, left: e.left, startX: p.x)
+        }
         // V2 lane: grab a B-roll shot to select and move it.
         if p.y < Self.brollTop {
             let time = t(p.x)
@@ -319,6 +441,8 @@ struct TimelineView: View {
             if abs(p.x - x1) <= 6 && p.x <= x1 + 1 { return .trim(clipID: c.id, left: false, startX: p.x) }
             start += c.duration
         }
+        // The body of a story clip: drag it to a new place (a click selects it).
+        if p.y >= Self.videoTop && p.y < Self.soundTop, let id = clipID(at: p.x) { return .move(clipID: id, startX: p.x) }
         return .scrub
     }
 }
