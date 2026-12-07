@@ -18,6 +18,8 @@ public struct MediaAsset: Codable, Identifiable, Equatable {
     public var fps: Double { Double(fpsNum) / Double(fpsDen) }
     public var frameDuration: Double { Double(fpsDen) / Double(fpsNum) }
     public var fileName: String { URL(fileURLWithPath: path).lastPathComponent }
+    /// A sound recorder's file (no picture).
+    public var isAudioOnly: Bool { width == 0 || height == 0 }
 }
 
 public struct Word: Codable, Equatable {
@@ -144,7 +146,12 @@ public struct Overlay: Codable, Equatable, Identifiable {
     public var volume: Float = 0
     /// A look on this shot only: "bw", "flicker" (old black-and-white film), "sepia" (nil = as shot).
     public var effect: String?
+    /// Effect Controls: position, scale, rotation, opacity, keyframes (times in this clip's source seconds).
+    public var motion: EffectControls?
+    /// Video track: 2 = V2 (the default), 3 = V3 … Higher tracks are drawn on top.
+    public var track: Int?
     public var duration: Double { srcOut - srcIn }
+    public var videoTrack: Int { max(2, track ?? 2) }
     public init(id: String = UUID().uuidString, assetId: String, srcIn: Double, srcOut: Double, anchorAsset: String, anchorSource: Double) {
         self.id = id; self.assetId = assetId; self.srcIn = srcIn; self.srcOut = srcOut
         self.anchorAsset = anchorAsset; self.anchorSource = anchorSource
@@ -302,6 +309,8 @@ public struct Project: Codable {
     public var clipMoves: [ClipMove] = []
     /// Effects on story clips (V1), pinned to a moment inside the clip so they survive re-cuts.
     public var clipFX: [ClipFX] = []
+    /// Effect Controls on story clips (position, scale, rotation, opacity, keyframes).
+    public var clipMotion: [ClipMotion] = []
     /// What each B-roll clip shows (one line, from its frames), so the AI can place it by meaning.
     public var brollNotes: [String: String] = [:]
     /// Graphics over the edit (titles, lower thirds, …) and the house look they start from.
@@ -329,7 +338,7 @@ public struct Project: Codable {
 
     enum CodingKeys: String, CodingKey {
         case version, name, media, clips, removed, pacing, notes, createdAt, updatedAt
-        case clipMoves, clipFX, brollNotes, manualRemovals, restored, splits, findings, aiProvider, aiError, order, takeGroups, excluded, multicam, overlays, broll, cutStyles, markers, transitions, graphics, brand, soundFiles, sounds, mix, reference, feelOverride, punches, proxies, subtitles, grade, wordFixes
+        case clipMoves, clipFX, clipMotion, brollNotes, manualRemovals, restored, splits, findings, aiProvider, aiError, order, takeGroups, excluded, multicam, overlays, broll, cutStyles, markers, transitions, graphics, brand, soundFiles, sounds, mix, reference, feelOverride, punches, proxies, subtitles, grade, wordFixes
         // Stage 1–2 files (one clip): read and converted, never written.
         case restoredSpans, splitPoints
     }
@@ -362,6 +371,7 @@ public struct Project: Codable {
         transitions = try c.decodeIfPresent([Transition].self, forKey: .transitions) ?? []
         clipMoves = try c.decodeIfPresent([ClipMove].self, forKey: .clipMoves) ?? []
         clipFX = try c.decodeIfPresent([ClipFX].self, forKey: .clipFX) ?? []
+        clipMotion = try c.decodeIfPresent([ClipMotion].self, forKey: .clipMotion) ?? []
         brollNotes = try c.decodeIfPresent([String: String].self, forKey: .brollNotes) ?? [:]
         // Graphics from the first (template) design are dropped rather than failing the whole project.
         graphics = (try? c.decodeIfPresent([Graphic].self, forKey: .graphics)) ?? []
@@ -395,7 +405,7 @@ public struct Project: Codable {
         try c.encode(multicam, forKey: .multicam)
         try c.encode(overlays, forKey: .overlays); try c.encode(broll, forKey: .broll)
         try c.encode(cutStyles, forKey: .cutStyles); try c.encode(markers, forKey: .markers); try c.encode(transitions, forKey: .transitions)
-        try c.encode(clipMoves, forKey: .clipMoves); try c.encode(clipFX, forKey: .clipFX); try c.encode(brollNotes, forKey: .brollNotes)
+        try c.encode(clipMoves, forKey: .clipMoves); try c.encode(clipFX, forKey: .clipFX); try c.encode(clipMotion, forKey: .clipMotion); try c.encode(brollNotes, forKey: .brollNotes)
         try c.encode(graphics, forKey: .graphics); try c.encode(brand, forKey: .brand)
         try c.encode(soundFiles, forKey: .soundFiles); try c.encode(sounds, forKey: .sounds); try c.encode(mix, forKey: .mix)
         try c.encodeIfPresent(reference, forKey: .reference); try c.encodeIfPresent(feelOverride, forKey: .feelOverride)
@@ -408,7 +418,10 @@ public struct Project: Codable {
         let listed = order.compactMap { id in media.first { $0.id == id } }
         let rest = media.filter { m in !order.contains(m.id) }
         let angles = Set(multicam.flatMap { g in g.angles.map(\.assetId).filter { $0 != g.audio } })
-        return (listed + rest).filter { !excluded.contains($0.id) && !angles.contains($0.id) && !broll.contains($0.id) }
+        // A sound recorder's file has no picture of its own: it's in the story only as a multicam's sound.
+        let sounds = Set(multicam.map(\.audio))
+        return (listed + rest).filter { !excluded.contains($0.id) && !angles.contains($0.id) && !broll.contains($0.id)
+            && (!$0.isAudioOnly || sounds.contains($0.id)) }
     }
 
     /// Timeline time of a moment of the footage, if that moment is in the edit.

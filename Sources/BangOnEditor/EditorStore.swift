@@ -17,6 +17,8 @@ final class EditorStore: ObservableObject {
     @Published var isPlaying = false
     @Published var selectedClipID: String?
     @Published var selectedOverlayID: String?
+    /// Pending preview rebuild while an Effect Controls value is dragged.
+    var controlsRebuild: Task<Void, Never>?
     @Published var selectedGraphicID: String?
     @Published var showNewGraphic = false
     @Published var showCaptions = false
@@ -311,7 +313,7 @@ final class EditorStore: ObservableObject {
             // 3b. A-roll and B-roll: new clips with (almost) no speech are pictures to cut to, not story.
             if var p = self.project {
                 let grouped = Set(p.multicam.flatMap { $0.angles.map(\.assetId) })
-                let pics = p.media.filter { m in fresh.contains(m.id) && !grouped.contains(m.id) && !p.broll.contains(m.id)
+                let pics = p.media.filter { m in fresh.contains(m.id) && !m.isAudioOnly && !grouped.contains(m.id) && !p.broll.contains(m.id)
                     && BrollNotes.looksLikeBroll(duration: m.duration, words: self.analyses[m.id]?.words.count ?? 0) }
                 // Never all of them: a shoot needs someone talking.
                 if !pics.isEmpty && pics.count < p.media.filter({ !p.broll.contains($0.id) }).count {
@@ -1469,18 +1471,18 @@ final class EditorStore: ObservableObject {
 
     func chooseImport() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.movie, .mpeg4Movie, .quickTimeMovie]
+        panel.allowedContentTypes = [.movie, .mpeg4Movie, .quickTimeMovie, .audio]
         panel.allowsMultipleSelection = true
-        panel.message = "Choose one clip, or every clip of a shoot"
+        panel.message = "Choose one clip, or every clip of a shoot (a sound recorder's files sync to the cameras)"
         guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
         importClips(panel.urls)
     }
 
     func chooseAdd() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.movie, .mpeg4Movie, .quickTimeMovie]
+        panel.allowedContentTypes = [.movie, .mpeg4Movie, .quickTimeMovie, .audio]
         panel.allowsMultipleSelection = true
-        panel.message = "Add clips to this project"
+        panel.message = "Add clips to this project (a sound recorder's files sync to the cameras)"
         guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
         addClips(panel.urls)
     }

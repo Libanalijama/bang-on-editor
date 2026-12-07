@@ -134,3 +134,32 @@ extension MulticamTests {
         XCTAssertFalse(p.clips.contains { $0.srcIn < 4.5 && $0.srcOut > 4.5 }, "the cut part stays cut")
     }
 }
+
+/// A separate sound recorder: its file has no picture, carries the sound, and the cameras give the picture.
+final class SoundRecorderTests: XCTestCase {
+    let mt = MulticamTests()
+
+    func testRecorderCarriesTheSoundAndCamerasThePicture() {
+        let room = mt.conversation(seconds: 220, seed: 11)
+        var rec = mt.asset("r", 200); rec.width = 0; rec.height = 0; rec.fpsNum = 30   // a .wav
+        let a = mt.asset("a", 150), b = mt.asset("b", 150)
+        let unsynced = { () -> MediaAsset in var s = mt.asset("s", 100); s.width = 0; s.height = 0; return s }()
+        let an = ["r": mt.analysis("r", Array(room.prefix(20000))),
+                  "a": mt.analysis("a", Array(room.dropFirst(500).prefix(15000))),
+                  "b": mt.analysis("b", Array(room.dropFirst(800).prefix(15000))),
+                  "s": mt.analysis("s", mt.conversation(seconds: 100, seed: 99))]
+        let groups = Multicam.findGroups([a, b, rec, unsynced], an)
+        XCTAssertEqual(groups.count, 1)
+        XCTAssertEqual(groups[0].audio, "r", "the recorder carries the sound")
+        XCTAssertEqual(groups[0].angle("a")!.offset, 5, accuracy: 0.02)
+        var p = Project(name: "t", media: [a, b, rec, unsynced], clips: [], removed: [], pacing: .tight)
+        p.multicam = groups
+        XCTAssertEqual(p.storyOrder.map(\.id), ["r"], "cameras are angles; an unsynced sound file is never a picture clip")
+        // With no automatic cut yet, the picture still comes from a camera that was rolling, never the recorder.
+        let pieces = Multicam.apply([Clip(id: "c", assetId: "r", srcIn: 10, srcOut: 40)], p)
+        XCTAssertFalse(pieces.isEmpty)
+        for c in pieces { XCTAssertNotNil(c.video, "a piece shows the recorder's (missing) picture"); XCTAssertNotEqual(c.videoAsset, "r") }
+        // Before any camera rolled (source 0–4 s) there's nothing to show but the recorder.
+        XCTAssertNil(MediaCheck.why(rec, against: a), "a sound file isn't left out for its shape or rate")
+    }
+}

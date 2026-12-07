@@ -69,7 +69,11 @@ struct LiveGraphicsLayer: NSViewRepresentable {
                 if abs(web.pageZoom - k * n.scale) > 1e-3 { web.pageZoom = k * n.scale }
                 web.isHidden = false
                 reloadIfChanged(g.id, web, dir: dir)
-                let local = max(0, t - start)
+                var local = max(0, t - start)
+                // Made longer than its render: hold before the exit, as the export does.
+                if let mv = g.movie, let len = GraphicHold.length(mv), g.duration > len + 0.04 {
+                    local = GraphicHold.renderTime(local, shown: g.duration, render: len, hold: GraphicHold.holdPoint(mv))
+                }
                 lastT[ObjectIdentifier(web)] = local
                 web.evaluateJavaScript("window.__player && window.__player.renderSeek(\(local))", completionHandler: nil)
             }

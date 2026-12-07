@@ -136,11 +136,12 @@ extension EditorStore {
             graphicsChange("Sound trimmed. ⌘Z to undo.") { $0.sounds[i] = so }; return
         }
         if let i = p.graphics.firstIndex(where: { $0.id == id }) {
-            // A graphic is a finished render: it can be shortened from its end, not stretched past it.
+            // Its start is part of its animation; the end can be pulled either way. Past the end of its render, the
+            // last frame holds (no new design needed).
             guard !leftEdge else { status = "Drag the graphic to move it; its start is part of its animation."; return }
-            let rendered = p.graphics[i].duration
-            let len = max(0.3, min(rendered, rendered + delta))
-            graphicsChange(len < rendered ? "Graphic shortened. ⌘Z to undo." : "A graphic can't run past its render; ask for a longer one.") { $0.graphics[i].duration = len }
+            let was = p.graphics[i].duration
+            let len = max(0.3, min(120, was + delta))
+            graphicsChange(len < was ? "Graphic shortened. ⌘Z to undo." : "Graphic made longer: it holds before its exit. ⌘Z to undo.") { $0.graphics[i].duration = len }
         }
     }
 

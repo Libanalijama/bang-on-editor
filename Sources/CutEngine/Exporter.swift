@@ -122,7 +122,7 @@ public enum CompositionBuilder {
         let ps = pieces(project)
         var renderSize = CGSize(width: 1920, height: 1080)
         var frameDuration = CMTime(value: 1001, timescale: 60000)
-        if let first = ps.first.flatMap({ project.asset($0.clip.videoAsset) }) {
+        if let first = ps.lazy.compactMap({ project.asset($0.clip.videoAsset) }).first(where: { !$0.isAudioOnly }) ?? project.pictureAsset {
             var (_, _, tf, size) = try await tracks(first)
             if let o = cache["size:" + first.id] { tf = o.2; size = o.3 }
             let r = size.applying(tf)
@@ -130,7 +130,7 @@ public enum CompositionBuilder {
             frameDuration = CMTime(value: CMTimeValue(first.fpsDen), timescale: CMTimeScale(first.fpsNum))
         }
         // Each layer: which track, its time range on the timeline and the transform that fits it to the frame.
-        struct Layer { var track: AVMutableCompositionTrack; var from: Double; var to: Double; var tf: CGAffineTransform; var fadeOut: Double; var top: Bool; var z = 0; var asset: String? = nil; var effect: String? = nil }
+        struct Layer { var track: AVMutableCompositionTrack; var from: Double; var to: Double; var tf: CGAffineTransform; var fadeOut: Double; var top: Bool; var z = 0; var asset: String? = nil; var effect: String? = nil; var motion: EffectControls? = nil; var mOffset = 0.0 }
         var layers: [Layer] = []
         func fit(_ tf: CGAffineTransform, _ size: CGSize) -> CGAffineTransform {
             let r = CGRect(origin: .zero, size: size).applying(tf)
@@ -152,7 +152,8 @@ public enum CompositionBuilder {
             if let srcV, pc.videoTo > pc.videoFrom {
                 let s = pc.clip.videoStart - pc.dissolveIn / 2
                 try vt.insertTimeRange(CMTimeRange(start: ct(s), duration: ct(pc.videoTo - pc.videoFrom)), of: srcV, at: ct(pc.videoFrom))
-                layers.append(Layer(track: vt, from: pc.videoFrom, to: pc.videoTo, tf: fit(tf, size), fadeOut: pc.dissolveOut, top: false, asset: vAsset.id, effect: project.effect(of: pc.clip)))
+                layers.append(Layer(track: vt, from: pc.videoFrom, to: pc.videoTo, tf: fit(tf, size), fadeOut: pc.dissolveOut, top: false, asset: vAsset.id, effect: project.effect(of: pc.clip),
+                                    motion: project.motion(of: pc.clip), mOffset: pc.clip.srcIn - pc.start))
             }
             if let srcA, pc.audioTo > pc.audioFrom {
                 let s = pc.clip.srcIn - pc.leadIn
@@ -177,7 +178,8 @@ public enum CompositionBuilder {
                 if let i = oLanes.firstIndex(where: { $0.end <= start + 1e-6 }) { lane = i } else { oLanes.append((try track(.video), 0)); lane = oLanes.count - 1 }
                 if (try? oLanes[lane].track.insertTimeRange(CMTimeRange(start: ct(o.srcIn), duration: ct(len)), of: srcV, at: ct(start))) != nil {
                     oLanes[lane].end = start + len
-                    layers.append(Layer(track: oLanes[lane].track, from: start, to: start + len, tf: fit(tf, size), fadeOut: 0, top: true, z: 1, effect: o.effect))
+                    layers.append(Layer(track: oLanes[lane].track, from: start, to: start + len, tf: fit(tf, size), fadeOut: 0, top: true,
+                                        z: o.videoTrack - 1, effect: o.effect, motion: o.motion, mOffset: o.srcIn - start))
                 }
             }
             if let srcA, o.volume > 0 {
@@ -218,11 +220,22 @@ public enum CompositionBuilder {
             guard let srcV = try await av.loadTracks(withMediaType: .video).first else { continue }
             sources.append(av)
             let movieLen = try await av.load(.duration).seconds
-            let len = min(g.duration, movieLen, total - start)
+            let len = min(g.duration, total - start)
             guard len > 0.04 else { continue }
             let lane: Int
             if let i = gTracks.firstIndex(where: { $0.end <= start + 1e-6 }) { lane = i } else { gTracks.append((try track(.video), 0)); lane = gTracks.count - 1 }
-            try gTracks[lane].track.insertTimeRange(CMTimeRange(start: .zero, duration: ct(len)), of: srcV, at: ct(start))
+            if len > movieLen + 0.04, movieLen > 0.1 {
+                // Made longer than its render: it plays in, freezes on the last moment it is fully on, then plays its exit.
+                let fd = min(1.0 / 30, movieLen / 2)
+                let h = min(max(fd, GraphicHold.holdPoint(path)), movieLen - fd), extra = len - movieLen
+                let tr = gTracks[lane].track
+                try tr.insertTimeRange(CMTimeRange(start: .zero, duration: ct(h)), of: srcV, at: ct(start))
+                try tr.insertTimeRange(CMTimeRange(start: ct(h), duration: ct(fd)), of: srcV, at: ct(start + h))
+                tr.scaleTimeRange(CMTimeRange(start: ct(start + h), duration: ct(fd)), toDuration: ct(extra))
+                try tr.insertTimeRange(CMTimeRange(start: ct(h), duration: ct(movieLen - h)), of: srcV, at: ct(start + h + extra))
+            } else {
+                try gTracks[lane].track.insertTimeRange(CMTimeRange(start: .zero, duration: ct(min(len, movieLen))), of: srcV, at: ct(start))
+            }
             gTracks[lane].end = start + len
             let size = try await srcV.load(.naturalSize)
             var gtf = fit(.identity, size)
@@ -232,7 +245,7 @@ public enum CompositionBuilder {
                 gtf = gtf.concatenating(CGAffineTransform(translationX: -c.x, y: -c.y)).concatenating(CGAffineTransform(scaleX: n.scale, y: n.scale))
                     .concatenating(CGAffineTransform(translationX: c.x + n.x * renderSize.width, y: c.y + n.y * renderSize.height))
             }
-            layers.append(Layer(track: gTracks[lane].track, from: start, to: start + len, tf: gtf, fadeOut: 0, top: true, z: 2 + lane))
+            layers.append(Layer(track: gTracks[lane].track, from: start, to: start + len, tf: gtf, fadeOut: 0, top: true, z: 100 + lane))
         }
         // Instructions: split the timeline at every layer edge; in each stretch, B-roll on top, then the
         // outgoing shot of a dissolve (fading out), then the incoming one.
@@ -262,7 +275,7 @@ public enum CompositionBuilder {
         let cardsRaw = project.placedGraphics.filter { $0.graphic.layout == "card" && $0.graphic.movie != nil && !liveGraphics.contains($0.graphic.id) }
             .map { (from: $0.start, to: $0.start + $0.graphic.duration) }
         let cards = CompositionBuilder.mergeCardWindows(cardsRaw)
-        let grading = project.grade.isActive || burn != nil || !moves.isEmpty || layers.contains { $0.effect != nil } || !cards.isEmpty
+        let grading = project.grade.isActive || burn != nil || !moves.isEmpty || layers.contains { $0.effect != nil || $0.motion != nil } || !cards.isEmpty
         for (a, b) in zip(cuts, cuts.dropFirst()) {
             let mid = (a + b) / 2
             let here = layers.filter { $0.from <= mid && $0.to > mid }
@@ -275,6 +288,7 @@ public enum CompositionBuilder {
                 gi.burn = burn
                 if project.grade.isActive { for l in here where l.z == 0 { if let id = l.asset { gi.graded[l.track.trackID] = id } } }
                 for l in here { if let fx = l.effect { gi.effects[l.track.trackID] = fx } }
+                for l in here { if let m = l.motion, !m.isIdentity { gi.motions[l.track.trackID] = (m, l.mOffset) } }
                 gi.transitions = moves.filter { $0.at + $0.duration / 2 > a && $0.at - $0.duration / 2 < b }
                 if let w = cards.first(where: { $0.from <= mid && $0.to > mid }) {
                     gi.pipTracks = Set(here.filter { !$0.top }.map { $0.track.trackID }); gi.pipFrom = w.from; gi.pipTo = w.to
@@ -411,7 +425,7 @@ public enum Exporter {
             ]
         }
         let ps = CompositionBuilder.pieces(project)
-        let rate0 = project.asset(project.clips.first?.assetId ?? "")?.fps ?? 25
+        let rate0 = project.pictureAsset?.fps ?? 25
         func gap(_ s: Double) -> [String: Any] {
             ["OTIO_SCHEMA": "Gap.1", "name": "", "source_range": ["OTIO_SCHEMA": "TimeRange.1", "start_time": rt(0, rate0),
              "duration": rt((s * rate0).rounded(), rate0)], "effects": [] as [Any], "markers": [] as [Any], "enabled": true, "metadata": [:] as [String: Any]]

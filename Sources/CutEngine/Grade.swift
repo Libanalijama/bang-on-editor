@@ -155,6 +155,8 @@ public final class GradedInstruction: NSObject, AVVideoCompositionInstructionPro
     /// up from `pipFrom` to `pipTo` (timeline seconds).
     public var pipTracks: Set<CMPersistentTrackID> = []
     public var pipFrom = 0.0, pipTo = 0.0
+    /// Effect Controls per track: the motion, and what to add to timeline seconds to get the clip's source time.
+    public var motions: [CMPersistentTrackID: (motion: EffectControls, offset: Double)] = [:]
 }
 
 /// Looks on one shot and quick transitions, drawn by the compositor. All are deterministic in time, so the
@@ -210,6 +212,24 @@ public enum ClipEffect {
     }
 
     /// The speaker shrunk from full frame (p = 0) into a rounded box on the right edge (p = 1), with a soft shadow.
+    /// Effect Controls: scaled and turned about the frame's centre, moved, then faded; clipped to the frame.
+    public static func move(_ img: CIImage, _ s: EffectControls.Sample, size: CGSize) -> CIImage {
+        let c = CGPoint(x: size.width / 2, y: size.height / 2)
+        let k = max(0, s.scale) / 100
+        let tf = CGAffineTransform(translationX: -c.x, y: -c.y)
+            .concatenating(CGAffineTransform(scaleX: k, y: k))
+            .concatenating(CGAffineTransform(rotationAngle: -s.rotation * .pi / 180))
+            .concatenating(CGAffineTransform(translationX: c.x + s.x * size.width, y: c.y - s.y * size.height))
+        var out = img.transformed(by: tf).cropped(to: CGRect(origin: .zero, size: size))
+        let o = max(0, min(1, s.opacity / 100))
+        if o < 0.9995 {
+            out = out.applyingFilter("CIColorMatrix", parameters: ["inputRVector": CIVector(x: CGFloat(o), y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: CGFloat(o), z: 0, w: 0), "inputBVector": CIVector(x: 0, y: 0, z: CGFloat(o), w: 0),
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: CGFloat(o))])
+        }
+        return out
+    }
+
     public static func pip(_ img: CIImage, size: CGSize, p: Double) -> CIImage {
         let W = size.width, H = size.height, k = CGFloat(p)
         let full = CGRect(origin: .zero, size: size)
@@ -371,6 +391,9 @@ public final class GradingCompositor: NSObject, AVVideoCompositing {
                 let o = Self.opacity(li, at: t)
                 if o < 0.999 {
                     img = img.applyingFilter("CIColorMatrix", parameters: ["inputAVector": CIVector(x: 0, y: 0, z: 0, w: CGFloat(o))])
+                }
+                if let m = (ins as? GradedInstruction)?.motions[li.trackID] {
+                    img = ClipEffect.move(img, m.motion.at(t.seconds + m.offset), size: size)
                 }
                 if pipTracks.contains(li.trackID) { pipped.append(img); continue }
                 frame = img.composited(over: frame)

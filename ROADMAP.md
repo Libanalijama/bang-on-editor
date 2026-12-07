@@ -414,3 +414,11 @@ pixels as before. Also fixed: the inspector's Length showed 0.0 s, and the toolb
 | Stage 10 (finishing) | ~1 h 15 min (10:45–12:00 UTC) | 56% (29→85%) | 8% (39→47%) |
 | Stage 11 (course review, library, Shotcraft, subtitles, test graphic) | ~1 h 30 min | window reset midway, 8% after | 69→70% |
 | Stage 12 (Premiere editing, effects, speaker-box cards, B-roll sort) | ~2 h | window reset midway, 23% after | 70→73% |
+
+## Premiere gaps closed (2026-12-07)
+- **Effect Controls** tab (Controls): Position, Scale, Rotation, Opacity for the selected clip or B-roll shot, with stopwatch keyframes, drag-or-type values, keyframe arrows and a keyframe strip. Renders in preview and export; goes to Premiere as Basic Motion / Opacity keyframes.
+- **Video tracks V2–V5**: drag B-roll up and down; higher tracks draw on top; the Premiere XML keeps the tracks.
+- **Graphics longer than their render**: they play in, freeze on the last fully-on moment, then play their exit (preview and export).
+- **Separate sound recorder**: an audio-only file syncs to the cameras by sound, carries the sound, and never becomes the picture; stretches no camera filmed are black. An unsynced sound file stays out of the story.
+- Whisper: any `ggml-*.bin` in the models folder is used (small.en was missing from this Mac).
+- Not yet tested: dragging an effect from the Effects panel onto a clip.

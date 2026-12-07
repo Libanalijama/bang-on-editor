@@ -88,9 +88,15 @@ extension Project {
             .filter { $0.start < duration }
     }
 
+    /// The footage that sets the edit's frame size and rate: the first clip with a picture (a sound recorder's
+    /// file has none), else any camera.
+    public var pictureAsset: MediaAsset? {
+        clips.lazy.compactMap { self.asset($0.videoAsset) }.first { !$0.isAudioOnly } ?? media.first { !$0.isAudioOnly }
+    }
+
     /// The size graphics are designed at: 1920×1080 for landscape edits, 1080×1920 for vertical ones.
     public var graphicSize: CGSize {
-        guard let a = clips.first.flatMap({ asset($0.videoAsset) }), a.height > a.width else { return CGSize(width: 1920, height: 1080) }
+        guard let a = pictureAsset, a.height > a.width else { return CGSize(width: 1920, height: 1080) }
         return CGSize(width: 1080, height: 1920)
     }
 }

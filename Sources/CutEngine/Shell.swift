@@ -46,7 +46,11 @@ public enum Tools {
             "\(home)/.cache/hyperframes/whisper/models/ggml-small.en.bin",
             "\(home)/.cache/whisper/ggml-small.en.bin",
         ]
-        return candidates.first { fm.fileExists(atPath: $0) }
+        if let found = candidates.first(where: { fm.fileExists(atPath: $0) }) { return found }
+        // Any other Whisper model put in the app's models folder (large-v3-turbo, medium …).
+        let dir = "\(home)/Library/Application Support/BangOnEditor/models"
+        return (try? fm.contentsOfDirectory(atPath: dir))?.filter { $0.hasPrefix("ggml-") && $0.hasSuffix(".bin") }.sorted()
+            .map { dir + "/" + $0 }.first { fm.fileExists(atPath: $0) }
     }
 }
 

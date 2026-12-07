@@ -10,7 +10,12 @@ public enum MediaProbe {
         let duration = try await asset.load(.duration).seconds
         let vTracks = try await asset.loadTracks(withMediaType: .video)
         let aTracks = try await asset.loadTracks(withMediaType: .audio)
-        guard let v = vTracks.first else { throw EngineError.badMedia("No video in \(url.lastPathComponent)") }
+        guard let v = vTracks.first else {
+            // A separate sound recorder's file: no picture, synced to the cameras by its sound.
+            guard !aTracks.isEmpty else { throw EngineError.badMedia("No video or sound in \(url.lastPathComponent)") }
+            return MediaAsset(id: stableId(for: path), path: path, duration: duration, fpsNum: 30, fpsDen: 1,
+                              width: 0, height: 0, hasAudio: true, startTimecodeFrames: nil, startTimecode: nil)
+        }
 
         let size = try await v.load(.naturalSize)
         let transform = try await v.load(.preferredTransform)
@@ -67,12 +72,12 @@ public enum MediaProbe {
 public enum MediaCheck {
     public static func mismatched(_ media: [MediaAsset], order: [String]) -> [MediaAsset] {
         let ordered = order.compactMap { id in media.first { $0.id == id } }
-        guard let ref = ordered.first(where: { $0.width >= $0.height }) ?? ordered.first else { return [] }
+        guard let ref = ordered.first(where: { !$0.isAudioOnly && $0.width >= $0.height }) ?? ordered.first(where: { !$0.isAudioOnly }) else { return [] }
         return ordered.filter { why($0, against: ref) != nil && $0.id != ref.id }
     }
 
     public static func why(_ m: MediaAsset, against ref: MediaAsset?) -> String? {
-        guard let ref else { return nil }
+        guard let ref, !m.isAudioOnly else { return nil }
         if (m.width > m.height) != (ref.width > ref.height) { return "\(m.width)×\(m.height) is a different shape from \(ref.width)×\(ref.height)" }
         if abs(m.fps - ref.fps) > 0.01 { return String(format: "%.2f fps, the edit is %.2f fps", m.fps, ref.fps) }
         return nil

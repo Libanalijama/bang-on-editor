@@ -18,6 +18,7 @@ struct SidePanel: View {
                 Text("Ask").tag(2)
                 Text("Clips").tag(3)
                 Text("Effects").tag(4)
+                Text("Controls").tag(5)
                 Text("Cuts").tag(0)
                 Text("Transcript").tag(1)
             }
@@ -30,6 +31,7 @@ struct SidePanel: View {
             case 1: TranscriptView(store: store)
             case 3: ClipsView(store: store)
             case 4: EffectsPanel(store: store)
+            case 5: EffectControlsPanel(store: store)
             default: ChatView(store: store)
             }
         }

@@ -1,7 +1,7 @@
 import Foundation
 
 /// Writes the edit as Final Cut Pro 7 XML (xmeml v4), the format Premiere Pro (File → Import) and
-/// DaVinci Resolve both read. V1 is the cut (with zooms as Basic Motion keyframes), V2 B-roll, V3+ graphics
+/// DaVinci Resolve both read. V1 is the cut (Effect Controls or zooms as Basic Motion keyframes), V2+ B-roll on its tracks, then graphics
 /// (their transparent renders), A1 the dialogue, A2+ music and effects. Plain subtitles go beside it as .srt.
 public enum PremiereXML {
     public static func write(_ p: Project, to path: String) throws {
@@ -18,7 +18,7 @@ public enum PremiereXML {
     }
 
     public static func xml(_ p: Project) -> String {
-        let first = p.clips.first.flatMap { p.asset($0.videoAsset) }
+        let first = p.pictureAsset
         let fpsNum = first?.fpsNum ?? 30, fpsDen = first?.fpsDen ?? 1
         let fps = Double(fpsNum) / Double(fpsDen)
         let timebase = Int(fps.rounded()), ntsc = fpsDen == 1001
@@ -50,7 +50,9 @@ public enum PremiereXML {
             let s = fr(t), e = fr(t + c.duration)
             defer { t += c.duration }
             guard e > s, let va = p.asset(c.videoAsset), let aa = p.asset(c.assetId) else { continue }
-            let motion = Self.motion(p, punches: punches, from: t, length: c.duration, frames: e - s, fr: fr)
+            // Effect Controls when the clip has them (they replace the zoom keyframes on that clip), else the zooms.
+            let motion = p.motion(of: c).map { Self.controls($0, src0: c.srcIn, frames: e - s, fr: fr) }
+                ?? Self.motion(p, punches: punches, from: t, length: c.duration, frames: e - s, fr: fr)
             v1 += clip(va.name, start: s, end: e, inF: fr(c.videoStart),
                        fileXML: file(va.id, path: va.path, duration: va.duration, width: va.width, height: va.height, audio: va.hasAudio, video: true),
                        fileDur: va.duration, extra: motion)
@@ -60,15 +62,19 @@ public enum PremiereXML {
                            fileDur: aa.duration)
             }
         }
-        // V2: B-roll.
-        var v2 = ""
+        // V2 and up: B-roll on the track it sits on (an overlap on one track gets a track of its own above).
+        let maxTrack = p.overlays.map(\.videoTrack).max() ?? 2
+        var bLanes: [[(end: Int, xml: String)]] = Array(repeating: [], count: maxTrack - 1)
         for (o, start) in p.placedOverlays.sorted(by: { $0.start < $1.start }) {
             guard let a = p.asset(o.assetId) else { continue }
             let len = min(o.duration, p.duration - start)
             let s = fr(start), e = fr(start + len)
             guard e > s else { continue }
-            v2 += clip(a.name, start: s, end: e, inF: fr(o.srcIn),
-                       fileXML: file(a.id, path: a.path, duration: a.duration, width: a.width, height: a.height, audio: a.hasAudio, video: true), fileDur: a.duration)
+            let x = clip(a.name, start: s, end: e, inF: fr(o.srcIn),
+                         fileXML: file(a.id, path: a.path, duration: a.duration, width: a.width, height: a.height, audio: a.hasAudio, video: true), fileDur: a.duration,
+                         extra: o.motion.map { Self.controls($0, src0: o.srcIn, frames: e - s, fr: fr) } ?? "")
+            let k = o.videoTrack - 2
+            if let i = bLanes[k].firstIndex(where: { $0.end <= s }) { bLanes[k][i].end = e; bLanes[k][i].xml += x } else { bLanes[k].append((e, x)) }
         }
         // V3+: graphics, a new track wherever two overlap.
         var gLanes: [(end: Int, xml: String)] = []
@@ -97,7 +103,8 @@ public enum PremiereXML {
         }
 
         func track(_ items: String) -> String { "<track>\(items)<enabled>TRUE</enabled><locked>FALSE</locked></track>" }
-        var video = track(v1) + track(v2)
+        var video = track(v1)
+        for lanes in bLanes { video += lanes.isEmpty ? track("") : lanes.map { track($0.xml) }.joined() }
         for l in gLanes { video += track(l.xml) }
         var audio = track(a1)
         for l in sLanes { audio += track(l.xml) }
@@ -107,6 +114,34 @@ public enum PremiereXML {
         <!DOCTYPE xmeml>
         <xmeml version="4"><sequence id="sequence-1"><name>\(esc(p.name))</name><duration>\(fr(p.duration))</duration>\(rate)<timecode>\(rate)<string>00:00:00:00</string><frame>0</frame><displayformat>NDF</displayformat></timecode><media><video>\(format)\(video)</video><audio><numOutputChannels>2</numOutputChannels>\(audio)</audio></media></sequence></xmeml>
         """
+    }
+
+    /// Effect Controls as Premiere's Basic Motion (scale, position, rotation) and Opacity, keyframes included.
+    static func controls(_ m: EffectControls, src0: Double, frames: Int, fr: (Double) -> Int) -> String {
+        guard !m.isIdentity else { return "" }
+        func param(_ id: String, _ name: String, _ prm: MotionParam, _ v: (Double) -> String) -> String {
+            guard let keys = prm.keys, !keys.isEmpty else { return "<parameter><parameterid>\(id)</parameterid><name>\(name)</name><value>\(v(prm.value))</value></parameter>" }
+            let ks = keys.map { "<keyframe><when>\(max(0, min(frames - 1, fr($0.t - src0))))</when><value>\(v($0.v))</value></keyframe>" }.joined()
+            return "<parameter><parameterid>\(id)</parameterid><name>\(name)</name>\(ks)</parameter>"
+        }
+        // FCP's centre is in half-frame units from the middle, down positive; keys of x and y are merged.
+        let times = Array(Set((m.x.keys ?? []).map(\.t) + (m.y.keys ?? []).map(\.t))).sorted()
+        let center: String
+        if times.isEmpty {
+            center = "<parameter><parameterid>center</parameterid><name>Center</name><value><horiz>\(String(format: "%.4f", m.x.value * 2))</horiz><vert>\(String(format: "%.4f", m.y.value * 2))</vert></value></parameter>"
+        } else {
+            center = "<parameter><parameterid>center</parameterid><name>Center</name>" + times.map { t in
+                "<keyframe><when>\(max(0, min(frames - 1, fr(t - src0))))</when><value><horiz>\(String(format: "%.4f", m.x.at(t) * 2))</horiz><vert>\(String(format: "%.4f", m.y.at(t) * 2))</vert></value></keyframe>"
+            }.joined() + "</parameter>"
+        }
+        var out = "<filter><effect><name>Basic Motion</name><effectid>basic</effectid><effectcategory>motion</effectcategory><effecttype>motion</effecttype><mediatype>video</mediatype>"
+            + param("scale", "Scale", m.scale) { String(format: "%.2f", $0) } + center
+            + param("rotation", "Rotation", m.rotation) { String(format: "%.2f", $0) } + "</effect></filter>"
+        if m.opacity != MotionParam(100) {
+            out += "<filter><effect><name>Opacity</name><effectid>opacity</effectid><effectcategory>motion</effectcategory><effecttype>motion</effecttype><mediatype>video</mediatype>"
+                + param("opacity", "opacity", m.opacity) { String(format: "%.1f", $0) } + "</effect></filter>"
+        }
+        return out
     }
 
     /// Basic Motion keyframes for the zooms over one clip (scale in %, centre so the zoom aims where it should).

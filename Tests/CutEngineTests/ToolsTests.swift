@@ -249,3 +249,58 @@ final class PlayerCopyTests: XCTestCase {
         XCTAssertEqual(back?.transitions.count, 1)
     }
 }
+
+final class EffectControlsTests: XCTestCase {
+    func testKeyframesInterpolateAndHold() {
+        var s = MotionParam(100)
+        XCTAssertEqual(s.at(3), 100)
+        s.toggleAnimation(at: 1)              // stopwatch on: key at 1 s holding 100
+        s.set(50, at: 3)                      // a change elsewhere makes a key there
+        XCTAssertEqual(s.keys?.count, 2)
+        XCTAssertEqual(s.at(0), 100, "held before the first key")
+        XCTAssertEqual(s.at(2), 75, accuracy: 1e-9)
+        XCTAssertEqual(s.at(9), 50, "held after the last key")
+        XCTAssertEqual(s.nextKey(after: 1), 3); XCTAssertEqual(s.previousKey(before: 3), 1)
+        s.toggleKey(at: 3); XCTAssertEqual(s.keys?.count, 1)
+        s.toggleAnimation(at: 1); XCTAssertNil(s.keys); XCTAssertEqual(s.value, 100)
+    }
+
+    func testClipMotionFollowsTheClipAndOldOverlaysDecode() throws {
+        let asset = MediaAsset(id: "a", path: "/tmp/a.mov", duration: 20, fpsNum: 25, fpsDen: 1, width: 1920, height: 1080,
+                               hasAudio: true, startTimecodeFrames: nil, startTimecode: nil)
+        var p = Project(name: "t", media: [asset], clips: [Clip(id: "1", assetId: "a", srcIn: 2, srcOut: 8)], removed: [], pacing: .tight)
+        var m = EffectControls(); m.scale = MotionParam(50); m.rotation = MotionParam(10)
+        p.setMotion(m, for: p.clips[0])
+        p.clips[0].srcIn = 3                                 // trimmed: the motion stays with the clip
+        XCTAssertEqual(p.motion(of: p.clips[0])?.scale.value, 50)
+        p.setMotion(EffectControls(), for: p.clips[0])       // identity removes it
+        XCTAssertNil(p.motion(of: p.clips[0])); XCTAssertTrue(p.clipMotion.isEmpty)
+        // A project saved before tracks and motion existed still opens, its B-roll on V2.
+        let json = #"{"id":"o","assetId":"b","srcIn":0,"duration":3,"anchorAsset":"a","anchorSource":4}"#
+        if let o = try? JSONDecoder().decode(Overlay.self, from: Data(json.utf8)) {
+            XCTAssertEqual(o.videoTrack, 2); XCTAssertNil(o.motion)
+        }
+    }
+
+    func testPremiereGetsBasicMotionKeyframes() {
+        var m = EffectControls()
+        m.scale.toggleAnimation(at: 2); m.scale.set(150, at: 4)
+        m.x = MotionParam(0.25)
+        let xml = PremiereXML.controls(m, src0: 2, frames: 100, fr: { Int(($0 * 25).rounded()) })
+        XCTAssertTrue(xml.contains("<name>Basic Motion</name>"))
+        XCTAssertTrue(xml.contains("<keyframe><when>0</when><value>100.00</value></keyframe><keyframe><when>50</when><value>150.00</value></keyframe>"))
+        XCTAssertTrue(xml.contains("<horiz>0.5000</horiz>"), "a quarter frame right is 0.5 in half-frame units")
+        XCTAssertFalse(xml.contains("Opacity"), "untouched opacity isn't written")
+        XCTAssertEqual(PremiereXML.controls(EffectControls(), src0: 0, frames: 10, fr: { Int($0) }), "")
+    }
+}
+
+final class GraphicHoldTests: XCTestCase {
+    func testLengthenedGraphicHoldsBeforeItsExit() {
+        // A 4.5 s render shown for 9 s, fully on at 3.5 s: plays in, holds 4.5 s, then plays its last second.
+        XCTAssertEqual(GraphicHold.renderTime(2, shown: 9, render: 4.5, hold: 3.5), 2)
+        XCTAssertEqual(GraphicHold.renderTime(6, shown: 9, render: 4.5, hold: 3.5), 3.5)
+        XCTAssertEqual(GraphicHold.renderTime(8.5, shown: 9, render: 4.5, hold: 3.5), 4, accuracy: 1e-9)
+        XCTAssertEqual(GraphicHold.renderTime(3, shown: 4, render: 4.5, hold: 3.5), 3, "a shortened one just plays")
+    }
+}

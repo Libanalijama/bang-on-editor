@@ -5,7 +5,7 @@ public enum Transcriber {
     public static func transcribe(wav: String, workDir: String) throws -> [Word] {
         let whisper = try Tools.require("whisper-cli")
         guard let model = Tools.whisperModel else {
-            throw EngineError.other("No Whisper model found. Put ggml-small.en.bin in ~/Library/Application Support/BangOnEditor/models/")
+            throw EngineError.other("No Whisper model found. Put ggml-small.en.bin (or another ggml Whisper model) in ~/Library/Application Support/BangOnEditor/models/")
         }
         let prefix = (workDir as NSString).appendingPathComponent("whisper")
         let r = try run(whisper, ["-m", model, "-f", wav, "-ojf", "-of", prefix, "-ml", "1", "--split-on-word", "-np"],

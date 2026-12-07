@@ -153,7 +153,7 @@ public enum Multicam {
         for i in ms.indices {
             for j in (i + 1)..<ms.count {
                 let (a, b) = (ms[i], ms[j])
-                guard abs(a.fps - b.fps) < 0.01, let s = sync(master: an[a.id]!, angle: an[b.id]!), s.confident else { continue }
+                guard a.isAudioOnly || b.isAudioOnly || abs(a.fps - b.fps) < 0.01, let s = sync(master: an[a.id]!, angle: an[b.id]!), s.confident else { continue }
                 edges[a.id, default: []].append((b.id, s))
                 var back = s; back.offset = -s.offset
                 edges[b.id, default: []].append((a.id, back))
@@ -164,7 +164,9 @@ public enum Multicam {
             var comp: [String] = [], stack = [m.id]
             while let c = stack.popLast() { guard seen.insert(c).inserted else { continue }; comp.append(c); stack += (edges[c] ?? []).map(\.0) }
             guard comp.count > 1 else { continue }
-            let master = comp.max { x, y in
+            // A separate recorder was rolling for the sound, so it carries it (the best-sounding one if several).
+            let recorders = comp.filter { id in media.first { $0.id == id }?.isAudioOnly == true }
+            let master = (recorders.isEmpty ? comp : recorders).max { x, y in
                 let ax = an[x]!, ay = an[y]!
                 let qx = ax.speechLevelDb - ax.noiseFloorDb, qy = ay.speechLevelDb - ay.noiseFloorDb
                 return abs(qx - qy) > 1 ? qx < qy : (media.first { $0.id == x }?.duration ?? 0) < (media.first { $0.id == y }?.duration ?? 0)
@@ -324,14 +326,25 @@ public enum Multicam {
         for o in g.overrides {
             for t in [o.span.start, o.span.end] where t > span.start && t < span.end { points.insert(t) }
         }
+        // Where each camera starts and stops rolling, so a stretch only partly filmed by one still uses it.
+        for a in g.angles {
+            guard let d = assets.first(where: { $0.id == a.assetId })?.duration else { continue }
+            for t in [a.offset, a.offset + d] where t > span.start + 0.001 && t < span.end - 0.001 { points.insert(t) }
+        }
         let ps = points.sorted()
         var out: [(TimeSpan, String)] = []
         for (s, e) in zip(ps, ps.dropFirst()) where e > s {
             let mid = (s + e) / 2
             var angle = g.auto.last { $0.at <= mid }?.angle ?? g.audio
             if let o = g.overrides.last(where: { $0.span.contains(mid) }) { angle = o.angle }
-            if let a = g.angle(angle), let d = assets.first(where: { $0.id == angle })?.duration,
-               !(s - a.offset >= -0.001 && e - a.offset <= d + 0.001) { angle = g.audio }
+            func rolling(_ id: String) -> Bool {
+                guard let a = g.angle(id), let m = assets.first(where: { $0.id == id }), !m.isAudioOnly else { return false }
+                return s - a.offset >= -0.001 && e - a.offset <= m.duration + 0.001
+            }
+            if !rolling(angle) {
+                // The sound angle's own picture, else (a sound recorder) the first camera rolling then.
+                angle = rolling(g.audio) ? g.audio : (g.angles.map(\.assetId).first(where: rolling) ?? g.audio)
+            }
             if let last = out.last, last.1 == angle { out[out.count - 1].0 = TimeSpan(last.0.start, e) } else { out.append((TimeSpan(s, e), angle)) }
         }
         return out
@@ -373,7 +386,7 @@ extension Multicam {
         for gi in p.multicam.indices {
             let g = p.multicam[gi]
             // All cameras at once (the Mac's video decoder runs several sessions in parallel).
-            let ms = g.angles.compactMap { p.asset($0.assetId) }
+            let ms = g.angles.compactMap { p.asset($0.assetId) }.filter { !$0.isAudioOnly }
             var got = [FaceActivity.Track?](repeating: nil, count: ms.count)
             var pct = [Double](repeating: 0, count: ms.count)
             let lock = NSLock()
