@@ -161,3 +161,34 @@ final class PremiereTests: XCTestCase {
         XCTAssertLessThan(box.width, 1920 * 0.35)
     }
 }
+
+final class CardWindowTests: XCTestCase {
+    func testTouchingCardsShareOneSpeakerBox() {
+        let m = CompositionBuilder.mergeCardWindows([(from: 13.4, to: 17.0), (from: 8.2, to: 13.37), (from: 25, to: 30)])
+        XCTAssertEqual(m.count, 2)
+        XCTAssertEqual(m[0].from, 8.2, accuracy: 1e-9); XCTAssertEqual(m[0].to, 17.0, accuracy: 1e-9)
+        XCTAssertEqual(m[1].from, 25, accuracy: 1e-9)
+    }
+}
+
+
+final class RemovalSpanTests: XCTestCase {
+    /// "My name is Leban, as you know, and I'm the co-founder": cutting "as you know," must not slide onto
+    /// "know, and I'm" because the nearest pauses sit after "you" and after "I'm".
+    func testCutStaysOnTheChosenWords() {
+        let hop = 0.01
+        let speech = [TimeSpan(19.86, 20.79), TimeSpan(20.94, 21.53), TimeSpan(21.78, 23.95)]
+        var env = [Float](repeating: -74, count: 2500)
+        for s in speech { for i in Int(s.start / hop)..<Int(s.end / hop) { env[i] = -25 } }
+        let t: [(String, Double, Double)] = [("My", 19.86, 20.0), ("name", 19.86, 20.05), ("is", 20.05, 20.17), ("Leban,", 20.17, 20.59),
+            ("as", 20.59, 20.71), ("you", 20.71, 20.79), ("know,", 20.94, 21.26), ("and", 21.26, 21.46), ("I'm", 21.46, 21.53),
+            ("the", 21.75, 21.8), ("co-founder", 21.8, 22.42)]
+        let a = MediaAnalysis(assetId: "a", envelope: env, hop: hop, noiseFloorDb: -74, speechLevelDb: -25,
+                              thresholdDb: -55, speech: speech, words: t.map { Word(text: $0.0, start: $0.1, end: $0.2) })
+        let s = ProjectEditor.removalSpan(a, 4...6, assetDuration: 25)
+        XCTAssertLessThanOrEqual(s.start, 20.65, "“as” must be inside the cut")
+        XCTAssertGreaterThanOrEqual(s.start, 20.38, "“Leban,” must stay")
+        XCTAssertGreaterThanOrEqual(s.end, 21.20, "“know,” must be inside the cut")
+        XCTAssertLessThanOrEqual(s.end, 21.36, "“and” must stay")
+    }
+}

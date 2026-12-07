@@ -232,12 +232,16 @@ public enum ProjectEditor {
         for n in 1..<max(1, a.speech.count) where a.speech[n].start > a.speech[n - 1].end {
             gaps.append(TimeSpan(a.speech[n - 1].end, a.speech[n].start))
         }
-        func dist(_ g: TimeSpan) -> Double { b < g.start ? g.start - b : b > g.end ? b - g.end : 0 }
-        if let g = gaps.min(by: { dist($0) < dist($1) }), dist(g) <= 0.45 {
-            return keepSide == .before ? min(g.start + pacing.tail, (g.start + g.end) / 2)
-                                       : max(g.end - pacing.lead, (g.start + g.end) / 2)
-        }
         func mid(_ x: Int) -> Double { (w[x].start + w[x].end) / 2 }
+        // Only a pause that sits between these two words: snapping to one past a neighbouring word would cut
+        // (or keep) the wrong words.
+        let lo = mid(k), hi = mid(k + 1)
+        func dist(_ g: TimeSpan) -> Double { b < g.start ? g.start - b : b > g.end ? b - g.end : 0 }
+        if let g = gaps.filter({ $0.end > lo && $0.start < hi }).min(by: { dist($0) < dist($1) }), dist(g) <= 0.45 {
+            let t = keepSide == .before ? min(g.start + pacing.tail, (g.start + g.end) / 2)
+                                        : max(g.end - pacing.lead, (g.start + g.end) / 2)
+            return min(max(t, lo), hi)
+        }
         return quietest(a, from: max(mid(k), w[k].end - 0.15), to: min(mid(k + 1), w[k + 1].start + 0.12))
     }
 

@@ -28,13 +28,18 @@ func runChat(_ args: [String]) {
     var clipID: String?
     if let n = Int(opt("--clip") ?? ""), n >= 1, n <= project.clips.count { clipID = project.clips[n - 1].id }
 
-    if let b = opt("--add-broll") {
-        // Adds a clip as B-roll (pictures to lay over the story).
+    // Adds clips as B-roll (pictures to lay over the story): --add-broll a.mp4 --add-broll b.mp4 …
+    for (i, a) in args.enumerated() where a == "--add-broll" && i + 1 < args.count {
         let sema = DispatchSemaphore(value: 0)
         var got: MediaAsset?
-        Task { got = try? await MediaProbe.probe(path: URL(fileURLWithPath: b).standardizedFileURL.path); sema.signal() }
+        Task { got = try? await MediaProbe.probe(path: URL(fileURLWithPath: args[i + 1]).standardizedFileURL.path); sema.signal() }
         sema.wait()
         if let m = got, !project.media.contains(where: { $0.id == m.id }) { project.media.append(m); project.broll.insert(m.id) }
+    }
+    // Like the app's import: each undescribed B-roll clip gets a one-line description from its frames.
+    let undescribed = project.media.filter { project.broll.contains($0.id) && project.brollNotes[$0.id] == nil }
+    if !undescribed.isEmpty {
+        for (k, v) in BrollNotes.describe(undescribed, projectDir: dir, progress: { print("…", $0) }) { project.brollNotes[k] = v }
     }
     if let snd = opt("--add-sound") {
         // Brings in a music or sound-effect file for Ask to place.

@@ -370,6 +370,27 @@ Honest gaps: no Effect Controls panel (scale, position, opacity keyframes per cl
 past the length it was rendered at (it re-designs instead); one B-roll track (V2) plus graphics, not V3+; the
 in-app preview window capture sometimes shows a stale frame (exports are correct).
 
+### Final test: asklibz edited by the software in the reference's style (2026-12-07)
+New project `Projects/asklibz-final` from the raw video, 7 B-roll clips and 6 quiet sounds. Steps:
+1. `boe chat --reference` studied the reference video.
+2. House style and gentle zooms were set.
+3. The Auto-Edit request ran with a style direction.
+
+The AI then made four explainer cards, a name super, three B-roll flashes on "founder, operator, builder", a billboard
+flash on "biggest brands", soft clicks and plain subtitles. Result: `final4.mov` (45 s).
+
+What the test caught and fixed in the software:
+- **A cut landed two words late.** The AI cut "as you know" and the editor removed "know, and I'm": cut points
+  snapped to the nearest pause even past another word. They now stay between the two words (regression test).
+- **Back-to-back cards made the speaker box grow and shrink between them.** Touching cards now share one box.
+- **The CLI didn't describe B-roll** the way the app's import does, and took only one `--add-broll`. Both fixed.
+- **Reference matching added 18 punch-ins** to a reference that uses none. Its zoom rule treats screen-recording
+  cuts as a reason to zoom. Overridden by hand this time; still to fix in StyleMatch.
+- **Reference matching replaced the house graphics brief** with the reference's screen-recording look. Overridden
+  by hand this time; still to fix.
+
+The source video already has a dark chart burned in at 13–19 s. The second card now covers it.
+
 ## Cost so far (Pro plan)
 | | Wall time | 5-hour window | Weekly |
 |---|---|---|---|

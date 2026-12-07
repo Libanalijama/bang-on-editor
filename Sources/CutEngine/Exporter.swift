@@ -17,6 +17,16 @@ public enum CompositionBuilder {
         return CMTime(value: CMTimeValue((s * Double(ts)).rounded()), timescale: ts)
     }
 
+    /// Cards that follow each other (gap under 0.1 s) share one speaker-box window, so the box stays put between them
+    /// instead of growing back to full frame and shrinking again.
+    public static func mergeCardWindows(_ ws: [(from: Double, to: Double)]) -> [(from: Double, to: Double)] {
+        var out: [(from: Double, to: Double)] = []
+        for w in ws.sorted(by: { $0.from < $1.from }) {
+            if let last = out.last, w.from - last.to < 0.1 { out[out.count - 1].to = max(last.to, w.to) } else { out.append(w) }
+        }
+        return out
+    }
+
     public struct Built {
         public var composition: AVMutableComposition
         public var audioMix: AVMutableAudioMix?
@@ -249,8 +259,9 @@ public enum CompositionBuilder {
         let moves = project.placedTransitions.filter { Transition.kinds.contains($0.transition.kind) }
             .map { (at: $0.at, kind: $0.transition.kind, duration: $0.transition.duration) }
         // Card graphics shrink the speaker into a box while they are up.
-        let cards = project.placedGraphics.filter { $0.graphic.layout == "card" && $0.graphic.movie != nil && !liveGraphics.contains($0.graphic.id) }
+        let cardsRaw = project.placedGraphics.filter { $0.graphic.layout == "card" && $0.graphic.movie != nil && !liveGraphics.contains($0.graphic.id) }
             .map { (from: $0.start, to: $0.start + $0.graphic.duration) }
+        let cards = CompositionBuilder.mergeCardWindows(cardsRaw)
         let grading = project.grade.isActive || burn != nil || !moves.isEmpty || layers.contains { $0.effect != nil } || !cards.isEmpty
         for (a, b) in zip(cuts, cuts.dropFirst()) {
             let mid = (a + b) / 2
