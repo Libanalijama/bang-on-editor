@@ -425,6 +425,7 @@ final class EditorStore: ObservableObject {
         let t = keepTime ?? currentTime
         if let old = built {
             let gen = AVAssetImageGenerator(asset: old.composition)
+            gen.videoComposition = old.videoComposition
             gen.appliesPreferredTrackTransform = true
             gen.maximumSize = CGSize(width: 1920, height: 1080)
             gen.requestedTimeToleranceBefore = .zero

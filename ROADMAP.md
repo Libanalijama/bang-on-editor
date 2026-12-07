@@ -348,6 +348,28 @@ Added:
 Not taken: the course's "generate dozens of style options and pick" loop (it costs a design per option, and usage
 is tight) and cloud rendering.
 
+### Stage 12: Premiere-style editing (2026-12-07)
+- **Timeline like Premiere.** Selection tool (V) and razor (C); drag a clip on V1 to reorder it (an insert line shows
+  where it lands); drag the edges of B-roll, sounds and graphics to trim them; snapping (S) to cuts, the playhead
+  and other items. Add Edit ⌘K, ripple trims Q / W, In / Out (I, O, X), extract (; or '), copy and paste ⌘C / ⌘V,
+  zoom to fit (`\`), J K L, Home / End, Esc clears the selection. All in the Edit menu too.
+- **Effects panel** (side panel, "Effects" tab), searchable like Premiere's: Black & White, Old Film Flicker, Sepia,
+  Gaussian Blur, Vignette, Warm, Cool, Punchy Contrast; transitions Cross Dissolve, Dip to Black, Dip to White,
+  Whip Pan, Glitch. Double-click applies to the selected clip or cut; drag onto the timeline also works (not
+  automation-tested). An "fx" badge marks clips with an effect.
+- **Explainer cards with the speaker box** (Nick Saraev's style): a full-screen card with headline, subline and a
+  data element, while the speaker shrinks into a rounded box on the right and comes back after. The AI picks these
+  with `"layout":"card"`.
+- **B-roll sorted on import.** Clips with no speech are marked B-roll, and each one gets a one-line description
+  from three frames, so the AI knows what every shot shows when it places them.
+- **Auto-Edit button**: one click for the full first edit (cuts, B-roll, graphics, subtitles, sound).
+- Checked in the real app: effect applied by double-click, razor cut, drag-reorder of a clip, undo of all three.
+  Card test: `Projects/beta-app/app4.mov` at 13–19 s (designed and rendered in about 3 min).
+
+Honest gaps: no Effect Controls panel (scale, position, opacity keyframes per clip); a graphic can't be stretched
+past the length it was rendered at (it re-designs instead); one B-roll track (V2) plus graphics, not V3+; the
+in-app preview window capture sometimes shows a stale frame (exports are correct).
+
 ## Cost so far (Pro plan)
 | | Wall time | 5-hour window | Weekly |
 |---|---|---|---|
@@ -363,3 +385,4 @@ is tight) and cloud rendering.
 | Stages 8+9 (style, zooms, scale, acceptance edit) | ~4 h 27 min (06:12–10:39 UTC; most of it unattended renders) | crossed a window reset (19%→reset, then 0→29%) | 9% (30→39%) |
 | Stage 10 (finishing) | ~1 h 15 min (10:45–12:00 UTC) | 56% (29→85%) | 8% (39→47%) |
 | Stage 11 (course review, library, Shotcraft, subtitles, test graphic) | ~1 h 30 min | window reset midway, 8% after | 69→70% |
+| Stage 12 (Premiere editing, effects, speaker-box cards, B-roll sort) | ~2 h | window reset midway, 23% after | 70→73% |

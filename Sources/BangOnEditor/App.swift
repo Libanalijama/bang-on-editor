@@ -292,7 +292,7 @@ struct ContentView: View {
                     Image(systemName: "cursorarrow").help("Selection tool (V)").tag(EditTool.select)
                     Image(systemName: "scissors").help("Razor tool (C)").tag(EditTool.razor)
                 }
-                .pickerStyle(.segmented).frame(width: 80)
+                .pickerStyle(.segmented).labelsHidden().frame(width: 80)
                 Toggle(isOn: $store.snapping) { Image(systemName: "arrow.left.and.line.vertical.and.arrow.right") }
                     .toggleStyle(.button).help("Snapping (S)")
                 Button { store.autoEdit() } label: { Label("Auto-Edit", systemImage: "wand.and.stars") }
